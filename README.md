@@ -25,7 +25,7 @@ tool automates the cleanup and walks you through the compaction.
 ## Quick start
 
 ```bash
-git clone git@github.com:UTshion/wsl_cleaner.git
+git clone https://github.com/UTshion/wsl_cleaner.git
 cd wsl_cleaner
 
 # 1. See what it would do (nothing is deleted):

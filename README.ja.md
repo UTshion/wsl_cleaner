@@ -26,7 +26,7 @@ WSL2 は Linux のファイルシステムを仮想ディスク（`ext4.vhdx`）
 ## クイックスタート
 
 ```bash
-git clone git@github.com:UTshion/wsl_cleaner.git
+git clone https://github.com/UTshion/wsl_cleaner.git
 cd wsl_cleaner
 
 # 1. 何をするか下見（削除は一切しません）:
