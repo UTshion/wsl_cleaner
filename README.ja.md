@@ -89,6 +89,11 @@ Bash、coreutils、`findmnt`、システム操作用の `sudo`。任意のツー
 のみ使用します（`cargo`・`uv`・`bun`・`pnpm`・`npm`・`go`・`pip`・`docker`・
 `nix`・`git`・`paccache`・`tune2fs`）。
 
+## クレジット
+
+プログレスバーとスピナーのコマは
+[cli-kit](https://github.com/benjilx/cli-kit)（MIT、© 2026 Ben Gordon）から移植しています。
+
 ## ライセンス
 
 [MIT](LICENSE)

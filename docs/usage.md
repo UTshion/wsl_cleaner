@@ -77,13 +77,29 @@ freed and a progress bar:
 ```
   Reclaimed this run
   used: 100.0 GiB  ->  88.0 GiB   (freed 12.0 GiB, goal 20 GiB)
-  ███████████████████░░░░░░░░░░░░░  60%  toward 20 GiB goal
+  ███████████████████▏············  60%  toward 20 GiB goal
 ```
 
 The bar reaches **100% at the reclaim goal** (`WSL_CLEANER_GOAL_GB`, default
 20 GiB) — the "just-right" amount for a healthy cleanup — and turns green once
 you hit it. Set the goal to match your machine, e.g. `WSL_CLEANER_GOAL_GB=40`.
 Under `--dry-run` the bar shows 0% (nothing was deleted).
+
+### Progress while it runs
+
+Searching for directories, measuring them and removing them show one line about
+the current step: a bar when the number of items is known, a spinner with the
+elapsed time when it is not.
+
+```
+··●·  Looking for  0:04  node_modules
+▒▒    Removing  ███████▊··················  4/10  …me/you/app/node_modules
+```
+
+Commands that print nothing until they are done (`docker system prune`,
+`npm cache clean`, `fstrim` and so on) run behind a spinner, and their output is
+printed afterwards. The line appears only on a terminal, never in pipes, logs or
+CI. `NO_COLOR` removes the colours.
 
 ### sudo: one password prompt
 
