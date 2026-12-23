@@ -133,7 +133,8 @@ spin() {
   if [ "$LIVE" -eq 0 ]; then ( "$@" ); return; fi
   local -n frames="SPIN_$kind"
   local pid rc i=0 cols count="" t0=$SECONDS
-  "$@" 3>&- &
+  # A background job ignores Ctrl+C by default; the command must still get it.
+  { trap - INT; "$@"; } 3>&- &
   pid=$!
   while [ "$i" -lt 15 ] && kill -0 "$pid" 2>/dev/null; do i=$(( i + 1 )); sleep 0.02; done
   if kill -0 "$pid" 2>/dev/null; then
@@ -158,7 +159,7 @@ spin() {
   return "$rc"
 }
 
-# Commands started by spin do not get Ctrl+C themselves, so stop them here.
+# Clear the progress line and stop what spin started.
 _stop() {
   local j; j=$(jobs -p)
   # shellcheck disable=SC2086
