@@ -42,6 +42,7 @@ cd wsl_cleaner
 ./wsl-cleaner.sh
 
 # 3. Windows 側で実際にディスクを縮小（手順はスクリプトも表示します）:
+#    (最後に windows/CDriveCleaner.ps1 を開くか尋ねます。そちらでも圧縮できます)
 #    wsl --shutdown
 #    wsl --manage <ディストロ名> --compact      # WSL 2.9.8 以降
 ```
@@ -90,6 +91,7 @@ Docker Desktop のデータは**別の** `docker_data.vhdx` にあり、こち�
 ## ドキュメント
 
 - [docs/usage.ja.md](docs/usage.ja.md) — 各カテゴリの詳細・リスク・ホスト側圧縮手順の完全ガイド（[English](docs/usage.md)）。
+- [docs/windows.ja.md](docs/windows.ja.md) — Windows のドライブの掃除と仮想ディスクの圧縮を行う `windows/CDriveCleaner.ps1` の使い方（[English](docs/windows.md)）。
 
 ## 必要環境
 

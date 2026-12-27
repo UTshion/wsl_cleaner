@@ -58,10 +58,10 @@ could free:
 
 ```
 == What can be freed ==
-  safe  Old build output            ████████████████████████████  74.0 GiB
-  safe  Package caches              ███████▎····················  19.2 GiB
-  ask   Docker containers + images  ██▊·························   7.1 GiB
-  ask   Large folders in ~/.cache   ██████████████▏·············  37.4 GiB
+  safe  Old build output            ████████████████████████████  40.0 GiB
+  safe  Package caches              ███████·····················  10.0 GiB
+  ask   Docker containers + images  ███▌························   5.0 GiB
+  ask   Large folders in ~/.cache   ██████████████··············  20.0 GiB
 ```
 
 Then the categories come one after another. *safe* ones ask `y/N` (or run by
@@ -104,9 +104,9 @@ While measuring there is one row per category, with a tick and the size as soon 
 it is done. While deleting, the bar shows how much space has been gained so far:
 
 ```
-  ✔ Package caches              ████████████████  19.2 GiB
+  ✔ Package caches              ████████████████  10.0 GiB
   ◉ Recent build output               ████              3s
-▒▒    Removing  ███████▊··················  4.1 GiB of 13.6 GiB  …me/you/app/target
+▒▒    Removing  ███████▊··················  3.0 GiB of 10.0 GiB  …me/you/app/target
 ```
 
 Commands that print nothing until they are done run behind a spinner with the
@@ -122,8 +122,8 @@ took, followed by a bar that is full at `WSL_CLEANER_GOAL_GB` (default 20 GiB):
 
 ```
 == Done ==
-  ✔ Old build output            ████████████████  74.0 GiB  1:12
-  ✔ Package caches              ████▏···········  19.2 GiB  0:31
+  ✔ Old build output            ████████████████  40.0 GiB  1:12
+  ✔ Package caches              ████············  10.0 GiB  0:31
   · Unused locales              skipped
   2 of 3 done in 2:04
 ```

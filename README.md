@@ -43,6 +43,7 @@ cd wsl_cleaner
 ./wsl-cleaner.sh
 
 # 3. From Windows, actually shrink the disk (the script prints this too):
+#    (at the end the script offers to open windows/CDriveCleaner.ps1, which does this for you)
 #    wsl --shutdown
 #    wsl --manage <DistroName> --compact      # WSL 2.9.8 or later
 ```
@@ -92,6 +93,7 @@ your choice, not even with `--yes`.
 ## Documentation
 
 - [docs/usage.md](docs/usage.md) — full walkthrough of every category, risks, and the host-side compaction ([日本語](docs/usage.ja.md)).
+- [docs/windows.md](docs/windows.md) — `windows/CDriveCleaner.ps1`, which cleans the Windows drives and does the compaction ([日本語](docs/windows.ja.md)).
 
 ## Requirements
 
