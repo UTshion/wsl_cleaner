@@ -68,7 +68,7 @@ IFS=' ' read -r -a PRUNE_NAMES <<< "${WSL_CLEANER_EXCLUDE:-\
 .git-credential-cache Trash snap .steam .wine}"
 
 # ---------- display helpers ----------
-if [ -t 1 ]; then
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
   c_reset=$'\e[0m'; c_bold=$'\e[1m'; c_grn=$'\e[32m'; c_ylw=$'\e[33m'
   c_cyn=$'\e[36m'; c_dim=$'\e[2m'; c_red=$'\e[31m'
 else
@@ -82,26 +82,106 @@ warn() { printf '  %s[!]%s %s\n'    "$c_ylw" "$c_reset" "$*"; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
 disk_line() { df -h / | awk 'NR==2{printf "used %s / free %s (%s)\n",$3,$4,$5}'; }
-size_of()   { [ -e "$1" ] && du -sh "$1" 2>/dev/null | cut -f1 || echo "-"; }
+size_of()   { [ -e "$1" ] && spin searching "Measuring" "$1" du -sh "$1" 2>/dev/null | cut -f1 || echo "-"; }
 
 # Used space on / in KiB (portable via POSIX df -k).
 disk_used_kb() { df -k / | awk 'NR==2{print $3}'; }
 
-# Render a simple CLI progress bar. draw_bar <percent 0-100> [label]
+# Bar and spinner frames follow "smooth", "searching" and "compacting" from
+# cli-kit (https://github.com/benjilx/cli-kit, MIT, (c) 2026 Ben Gordon).
+BAR_PART=("" "▏" "▎" "▍" "▌" "▋" "▊" "▉")
+# shellcheck disable=SC2034  # used by name in spin
+SPIN_searching=("●···" "·●··" "··●·" "···●" "···●" "··●·" "·●··" "●···")
+# shellcheck disable=SC2034
+SPIN_compacting=("░░░░" "░░░░" "▒░░ " "▒░░ " "▒▒  " "▒▒  " "▓░  " "▓░  " "█   " "█   " "█   ")
+
+# The progress line is drawn on fd 3, so it stays visible inside $(...) and
+# when a command's own stderr is redirected. Never in pipes, logs or CI.
+exec 3>&2
+LIVE=0
+[ -t 1 ] && [ -t 2 ] && [ -z "${CI:-}" ] && [ "${TERM:-dumb}" != dumb ] && LIVE=1
+STEP=0; STEPS=0   # item <STEP> of <STEPS>; the line gets a bar when STEPS > 1
+
+# bar <value> <max> <width> — proportional bar with 1/8-character steps.
+bar() {
+  local val="$1" max="$2" width="$3" n i=0 out="" rest=""
+  [ "$max" -gt 0 ] || max=1
+  n=$(( val * width * 8 / max )); [ "$n" -gt $(( width * 8 )) ] && n=$(( width * 8 ))
+  while [ "$i" -lt $(( n / 8 )) ]; do out+="█"; i=$(( i + 1 )); done
+  if [ $(( n % 8 )) -gt 0 ]; then out+="${BAR_PART[$(( n % 8 ))]}"; i=$(( i + 1 )); fi
+  while [ "$i" -lt "$width" ]; do rest+="·"; i=$(( i + 1 )); done
+  printf '%s%s%s%s' "$out" "$c_dim" "$rest" "$c_reset"
+}
+
+# fit <text> <columns> — cut the front so that the end of a path stays readable.
+# Full-width characters (3 bytes in UTF-8) count as two columns.
+_bytes() { local LC_ALL=C; printf '%s' "${#1}"; }
+fit() {
+  local t="$1" room="$2"
+  [ "$room" -ge 6 ] || return 0
+  [ $(( ${#t} + ($(_bytes "$t") - ${#t}) / 2 )) -le "$room" ] && { printf '%s' "$t"; return; }
+  [ "${#t}" -gt "$room" ] && t="${t: -$room}"
+  while [ $(( ${#t} + ($(_bytes "$t") - ${#t}) / 2 )) -ge "$room" ]; do t="${t:1}"; done
+  printf '…%s' "$t"
+}
+
+# spin <searching|compacting> <label> <detail> <command...>
+# Runs the command (in a subshell) with a progress line once it takes longer
+# than 0.3 s. Returns the command's status.
+spin() {
+  local kind="$1" label="$2" detail="$3"; shift 3
+  if [ "$LIVE" -eq 0 ]; then ( "$@" ); return; fi
+  local -n frames="SPIN_$kind"
+  local pid rc i=0 cols count="" t0=$SECONDS
+  # A background job ignores Ctrl+C by default; the command must still get it.
+  { trap - INT; "$@"; } 3>&- &
+  pid=$!
+  while [ "$i" -lt 15 ] && kill -0 "$pid" 2>/dev/null; do i=$(( i + 1 )); sleep 0.02; done
+  if kill -0 "$pid" 2>/dev/null; then
+    cols=$(stty size <&3 2>/dev/null | cut -d' ' -f2); [ "${cols:-0}" -gt 0 ] || cols=80
+    if [ "$STEPS" -gt 1 ]; then
+      i=$(( cols - ${#label} - 30 )); [ "$i" -gt 26 ] && i=26; [ "$i" -lt 8 ] && i=8
+      count="$c_cyn$(bar $(( STEP - 1 )) "$STEPS" "$i")$c_reset  $STEP/$STEPS"
+      detail=$(fit "$detail" $(( cols - ${#label} - i - 2 * ${#STEPS} - 13 )))
+    else
+      detail=$(fit "$detail" $(( cols - ${#label} - 18 )))
+    fi
+    i=0
+    while kill -0 "$pid" 2>/dev/null; do
+      [ "$STEPS" -gt 1 ] || count=$(printf '%d:%02d' $(( (SECONDS - t0) / 60 )) $(( (SECONDS - t0) % 60 )))
+      printf '\r\e[2K%s%s%s  %s  %s  %s%s%s' "$c_cyn" "${frames[$(( i % ${#frames[@]} ))]}" "$c_reset" \
+        "$label" "$count" "$c_dim" "$detail" "$c_reset" >&3
+      i=$(( i + 1 )); sleep 0.1
+    done
+    printf '\r\e[2K' >&3
+  fi
+  wait "$pid"; rc=$?
+  return "$rc"
+}
+
+# Clear the progress line and stop what spin started.
+_stop() {
+  local j; j=$(jobs -p)
+  # shellcheck disable=SC2086
+  [ -n "$j" ] && kill $j 2>/dev/null
+  [ "$LIVE" -eq 1 ] && printf '\r\e[2K' >&3
+  printf '\n'; warn "interrupted."
+  exit "$1"
+}
+trap '_stop 130' INT
+trap '_stop 143' TERM
+
+# Render the reclaim bar. draw_bar <percent 0-100> [label]
 # The bar reaches 100% at the reclaim goal (see GOAL_GB), so a good cleanup fills it.
 draw_bar() {
-  local pct="$1" label="${2:-}" width=32 filled i bar=""
+  local pct="$1" label="${2:-}"
   [ "$pct" -lt 0 ] && pct=0
   [ "$pct" -gt 100 ] && pct=100
-  filled=$(( pct * width / 100 ))
-  for ((i=0; i<width; i++)); do
-    if [ "$i" -lt "$filled" ]; then bar+="█"; else bar+="░"; fi
-  done
   # color: red <34, yellow <67, green otherwise
   local col="$c_grn"
   [ "$pct" -lt 67 ] && col="$c_ylw"
   [ "$pct" -lt 34 ] && col="$c_red"
-  printf '  %s%s%s %3d%%  %s\n' "$col" "$bar" "$c_reset" "$pct" "$label"
+  printf '  %s%s%s %3d%%  %s\n' "$col" "$(bar "$pct" 100 32)" "$c_reset" "$pct" "$label"
 }
 
 # Category confirmation. With --yes, "safe" categories auto-run; others always ask.
@@ -127,13 +207,26 @@ rm_path() {
   if [ ! -e "$p" ]; then skip "not present: $p"; return; fi
   local sz; sz=$(size_of "$p")
   if [ "$DRY_RUN" -eq 1 ]; then warn "[dry-run] would remove ($sz): $p"; return; fi
-  rm -rf -- "$p" && ok "removed ($sz): $p"
+  spin compacting "Removing" "$p" rm -rf -- "$p" && ok "removed ($sz): $p"
 }
 
 run_cmd() {
   if [ "$DRY_RUN" -eq 1 ]; then warn "[dry-run] $*"; return 0; fi
   say "  ${c_dim}\$ $*${c_reset}"
   "$@"
+}
+
+# run_quiet <command...> — run_cmd for commands that say nothing until they are
+# done: a spinner while they run, then their output.
+run_quiet() {
+  if [ "$DRY_RUN" -eq 1 ] || [ "$LIVE" -eq 0 ]; then run_cmd "$@"; return; fi
+  # sudo may have to ask for the password again; leave it the terminal then
+  if [ "$1" = sudo ] && ! sudo -n true 2>/dev/null; then run_cmd "$@"; return; fi
+  say "  ${c_dim}\$ $*${c_reset}"
+  local out rc
+  out=$(spin compacting "Running" "$*" "$@" 2>&1); rc=$?
+  [ -n "$out" ] && printf '%s\n' "$out"
+  return "$rc"
 }
 
 # find over all scan roots, pruning tool-internal/cache dirs first.
@@ -153,6 +246,17 @@ find_roots() {
   done
 }
 
+# rm_path for everything in FOUND
+rm_found() {
+  local p
+  STEP=0; STEPS=${#FOUND[@]}
+  for p in ${FOUND[@]+"${FOUND[@]}"}; do STEP=$(( STEP + 1 )); rm_path "$p"; done
+  STEPS=0
+}
+
+# exec, so that stopping the job stops cargo itself. Only through spin (subshell).
+cargo_clean() { cd "$1" && exec cargo clean >/dev/null 2>&1; }
+
 # ================================================================
 say "${c_bold}wsl-cleaner${c_reset} — WSL2 disk reclaimer"
 [ "$DRY_RUN" -eq 1 ] && warn "DRY-RUN: nothing will be deleted."
@@ -167,7 +271,10 @@ hdr "1. Build artifacts (Rust target/, JS build output)"
 say "  ${c_dim}Regenerable via 'cargo build' / your JS build. Often the largest reclaim.${c_reset}"
 if confirm_category "Remove build artifacts" safe; then
   # Rust: cargo clean where a sibling Cargo.toml exists (skips vendored copies under node_modules)
-  while IFS= read -r target_dir; do
+  mapfile -t FOUND < <(spin searching "Looking for" "Rust target/" find_roots -type d -name target -prune | grep -v node_modules)
+  STEP=0; STEPS=${#FOUND[@]}
+  for target_dir in ${FOUND[@]+"${FOUND[@]}"}; do
+    STEP=$(( STEP + 1 ))
     proj="$(dirname "$target_dir")"
     [ -f "$proj/Cargo.toml" ] || continue
     sz=$(size_of "$target_dir")
@@ -175,17 +282,19 @@ if confirm_category "Remove build artifacts" safe; then
       warn "[dry-run] cargo clean ($sz): $proj"
     elif have cargo; then
       say "  ${c_dim}\$ cargo clean @ $proj ($sz)${c_reset}"
-      ( cd "$proj" && cargo clean >/dev/null 2>&1 ) && ok "clean: $proj ($sz)"
+      spin compacting "Cleaning" "$proj" cargo_clean "$proj" && ok "clean: $proj ($sz)"
     else
       rm_path "$target_dir"   # no cargo -> just remove the dir
     fi
-  done < <(find_roots -type d -name target -prune | grep -v node_modules)
+  done
+  STEPS=0
 
   # JS framework build/cache output dirs (all regenerable by a rebuild)
-  while IFS= read -r d; do rm_path "$d"; done < <(
-    find_roots -type d \( -name .next -o -name .nuxt -o -name .turbo \
+  mapfile -t FOUND < <(
+    spin searching "Looking for" "JS build output" find_roots -type d \( -name .next -o -name .nuxt -o -name .turbo \
       -o -name .parcel-cache -o -name .svelte-kit \) -prune
   )
+  rm_found
 else
   skip "skipped"
 fi
@@ -196,7 +305,10 @@ fi
 hdr "2. node_modules (lockfile present = reproducible)"
 say "  ${c_dim}Only dirs whose project has a lockfile; restore with npm ci / pnpm i / bun i.${c_reset}"
 if confirm_category "Remove reproducible node_modules" safe; then
-  while IFS= read -r nm; do
+  mapfile -t FOUND < <(spin searching "Looking for" "node_modules" find_roots -type d -name node_modules -prune)
+  STEP=0; STEPS=${#FOUND[@]}
+  for nm in ${FOUND[@]+"${FOUND[@]}"}; do
+    STEP=$(( STEP + 1 ))
     proj="$(dirname "$nm")"
     if [ -f "$proj/package.json" ] && \
        { [ -f "$proj/package-lock.json" ] || [ -f "$proj/pnpm-lock.yaml" ] || \
@@ -205,7 +317,8 @@ if confirm_category "Remove reproducible node_modules" safe; then
     else
       skip "no lockfile, keeping: $nm"
     fi
-  done < <(find_roots -type d -name node_modules -prune)
+  done
+  STEPS=0
 else
   skip "skipped"
 fi
@@ -216,18 +329,19 @@ fi
 hdr "3. Package-manager & toolchain caches"
 say "  ${c_dim}Global download caches; pruned safely and re-fetched on next use.${c_reset}"
 if confirm_category "Prune caches" safe; then
-  have cargo && run_cmd cargo cache -a 2>/dev/null || {
+  have cargo && run_quiet cargo cache -a 2>/dev/null || {
     rm_path "$HOME/.cargo/registry/src"
     rm_path "$HOME/.cargo/registry/cache"
   }
-  have uv    && run_cmd uv cache prune
-  have bun   && run_cmd bun pm cache rm
-  have pnpm  && run_cmd pnpm store prune
-  have npm   && run_cmd npm cache clean --force
-  have go    && run_cmd go clean -cache -modcache
-  have pip   && run_cmd pip cache purge
+  have uv    && run_quiet uv cache prune
+  have bun   && run_quiet bun pm cache rm
+  have pnpm  && run_quiet pnpm store prune
+  have npm   && run_quiet npm cache clean --force
+  have go    && run_quiet go clean -cache -modcache
+  have pip   && run_quiet pip cache purge
   # Terraform provider caches (terraform init restores them)
-  while IFS= read -r tf; do rm_path "$tf"; done < <(find_roots -type d -name .terraform -prune)
+  mapfile -t FOUND < <(spin searching "Looking for" ".terraform" find_roots -type d -name .terraform -prune)
+  rm_found
 else
   skip "skipped"
 fi
@@ -255,8 +369,8 @@ hdr "5. Docker (unused images / build cache)"
 if have docker && docker info >/dev/null 2>&1; then
   docker system df 2>/dev/null | sed 's/^/  /'
   if confirm_category "docker prune (buildx + system, keeps named volumes)" safe; then
-    run_cmd docker buildx prune -af
-    run_cmd docker system prune -af   # note: no --volumes, so named data volumes survive
+    run_quiet docker buildx prune -af
+    run_quiet docker system prune -af   # note: no --volumes, so named data volumes survive
   else skip "skipped"; fi
 else
   skip "docker not available"
@@ -280,20 +394,23 @@ fi
 # 7. Python virtualenvs (needs confirmation: may be active)
 # ================================================================
 hdr "7. Python virtualenvs (.venv / venv)"
-mapfile -t VENVS < <(find_roots -type d \( -name .venv -o -name venv \) -prune)
+mapfile -t VENVS < <(spin searching "Looking for" "virtualenvs" find_roots -type d \( -name .venv -o -name venv \) -prune)
 if [ "${#VENVS[@]}" -eq 0 ]; then
   skip "none found"
 else
   say "  ${c_dim}Restore with: uv sync / pip install -r requirements.txt / poetry install${c_reset}"
+  STEP=0; STEPS=${#VENVS[@]}
   for v in "${VENVS[@]}"; do
+    STEP=$(( STEP + 1 ))
     proj="$(dirname "$v")"
     lock="no-manifest(regeneration NOT guaranteed)"
     { [ -f "$proj/uv.lock" ] || [ -f "$proj/requirements.txt" ] || \
       [ -f "$proj/pyproject.toml" ] || [ -f "$proj/Pipfile.lock" ]; } && lock="manifest present"
     say "  - $(size_of "$v")  $lock  $v"
   done
+  STEPS=0
   if confirm_category "Remove ALL listed virtualenvs" ask; then
-    for v in "${VENVS[@]}"; do rm_path "$v"; done
+    FOUND=("${VENVS[@]}"); rm_found
   else
     skip "skipped (remove individually if you prefer)"
   fi
@@ -305,9 +422,12 @@ fi
 hdr "8. Git repack for large repos"
 if have git; then
   # find .git dirs and size their packfiles; offer gc on the largest
+  mapfile -t FOUND < <(spin searching "Looking for" "Git repositories" find_roots -type d -name .git -prune)
   mapfile -t BIGREPOS < <(
-    find_roots -type d -name .git -prune | while read -r g; do
-      sz=$(du -sm "$g" 2>/dev/null | cut -f1)
+    STEP=0; STEPS=${#FOUND[@]}
+    for g in ${FOUND[@]+"${FOUND[@]}"}; do
+      STEP=$(( STEP + 1 ))
+      sz=$(spin searching "Measuring" "$g" du -sm "$g" 2>/dev/null | cut -f1)
       [ "${sz:-0}" -ge 100 ] && printf '%s\t%s\n' "$sz" "$(dirname "$g")"
     done | sort -rn | head -10 | cut -f2-
   )
@@ -386,7 +506,7 @@ if [ "$SUDO_OK" -eq 1 ]; then
       if [ "$DRY_RUN" -eq 1 ]; then
         warn "[dry-run] sudo find /usr/share/locale -mindepth 1 -maxdepth 1 -type d ${keep_expr[*]} -exec rm -rf {} +"
       else
-        run_cmd sudo find /usr/share/locale -mindepth 1 -maxdepth 1 -type d "${keep_expr[@]}" -exec rm -rf {} +
+        run_quiet sudo find /usr/share/locale -mindepth 1 -maxdepth 1 -type d "${keep_expr[@]}" -exec rm -rf {} +
       fi
     else skip "skipped"; fi
   fi
@@ -428,7 +548,7 @@ hdr "10. fstrim (return freed blocks to the host)"
 say "Now: $(disk_line)"
 if have sudo && have fstrim; then
   if confirm_category "Run fstrim -av" ask; then
-    run_cmd sudo fstrim -av
+    run_quiet sudo fstrim -av
   else skip "skipped (run before compacting the vhdx)"; fi
 else
   warn "run manually: sudo fstrim -av"

@@ -88,6 +88,11 @@ Bash, coreutils, `findmnt`, and `sudo` for the system-level steps. Optional
 tools are used only when present (`cargo`, `uv`, `bun`, `pnpm`, `npm`, `go`,
 `pip`, `docker`, `nix`, `git`, `paccache`, `tune2fs`).
 
+## Credits
+
+Progress bar and spinner frames are ported from
+[cli-kit](https://github.com/benjilx/cli-kit) (MIT, © 2026 Ben Gordon).
+
 ## License
 
 [MIT](LICENSE)
