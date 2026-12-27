@@ -78,3 +78,15 @@ Docker のディスクの圧縮には、管理者権限と Docker Desktop の終
 
 圧縮は SSD への書き込みを伴うので、戻る量が 2 GB 未満のディストロは飛ばします。成功したかどうかは、
 終了コードではなくファイルのサイズで判断します。
+
+## WSL から開けないとき
+
+`run-from-wsl.sh` は、マウントされた Windows のドライブから `powershell.exe` を自分で探します。
+`/etc/wsl.conf` に `appendWindowsPath=false` があっても動きます。開けないときは、次のどれかを
+メッセージで知らせます。
+
+- **見つからない、または Windows のドライブがマウントされていない**: `/etc/wsl.conf` の `[automount]` を確認します。
+- **interop が無効**: `[interop]` の `enabled` を確認し、Windows で `wsl --shutdown` を実行します。
+- **見つかったが起動しない**: 新しい WSL の画面を開いて、もう一度試します。
+
+どの場合も、上の手順で Windows から直接起動できます。

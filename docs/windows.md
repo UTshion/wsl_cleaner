@@ -80,3 +80,14 @@ otherwise `fstrim` followed by `Optimize-VHD` or `diskpart` as administrator. Do
 disk always needs administrator rights and Docker Desktop closed. A distro is skipped
 when less than 2 GB would come back, because compacting writes to the SSD. Success is
 judged by the size of the file, not by the exit code.
+
+## If it does not open from WSL
+
+`run-from-wsl.sh` finds `powershell.exe` on the mounted Windows drives by itself, also with
+`appendWindowsPath=false` in `/etc/wsl.conf`. Its message says which of these it is:
+
+- **not found, or no Windows drive mounted**: check `[automount]` in `/etc/wsl.conf`.
+- **interop is off**: check `enabled` under `[interop]`, then run `wsl --shutdown` in Windows.
+- **found, but did not start**: open a new WSL window and try again.
+
+In every case the script can still be started from Windows, as described above.
