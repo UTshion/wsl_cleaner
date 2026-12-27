@@ -939,10 +939,24 @@ run_trim() {
 # Windows side: how large the .vhdx files are. Read-only.
 # ================================================================
 wait_host() { local i=0; while kill -0 "$1" 2>/dev/null && [ "$i" -lt 200 ]; do sleep 0.1; i=$(( i + 1 )); done; }
+# Windows programs are often not on PATH here ([interop] appendWindowsPath=false).
+win_exe() { # win_exe <name> <path below the drive>: prints where it is, or fails
+  command -v "$1" 2>/dev/null && return 0
+  local m p
+  # every mounted Windows drive: the mount root can be changed in /etc/wsl.conf
+  while IFS= read -r m; do
+    p="$(printf '%b' "$m")/$2"
+    [ -f "$p" ] && { printf '%s\n' "$p"; return 0; }
+  done < <(awk '($3 == "9p" || $3 == "drvfs" || $3 == "virtiofs") { print $2 }' "$MOUNTS")
+  return 1
+}
+MOUNTS="${WSL_CLEANER_MOUNTS:-/proc/self/mounts}"   # another file only for tests
+POWERSHELL=$(win_exe powershell.exe Windows/System32/WindowsPowerShell/v1.0/powershell.exe) || POWERSHELL=
+WSL_EXE=$(win_exe wsl.exe Windows/System32/wsl.exe) || WSL_EXE=
 host_info() { # prints: <name>\t<bytes>\t<path>
-  have powershell.exe || return 0
+  [ -n "$POWERSHELL" ] || return 0
   # shellcheck disable=SC2016  # PowerShell variables
-  timeout 20 powershell.exe -NoProfile -NonInteractive -Command '
+  timeout 20 "$POWERSHELL" -NoProfile -NonInteractive -Command '
     [Console]::OutputEncoding = [Text.Encoding]::UTF8
     Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss | ForEach-Object {
       $base = ([string]$_.GetValue("BasePath")).Replace("\\?\", "")
@@ -955,8 +969,8 @@ host_info() { # prints: <name>\t<bytes>\t<path>
 # wsl.exe has "--manage <distro> --compact" since WSL 2.9.8. It trims by itself.
 has_compact() {
   local h
-  have wsl.exe || return 1
-  h=$(timeout 10 wsl.exe --help 2>/dev/null </dev/null | tr -d '\0')
+  [ -n "$WSL_EXE" ] || return 1
+  h=$(timeout 10 "$WSL_EXE" --help 2>/dev/null </dev/null | tr -d '\0')
   [[ "$h" == *--compact* ]]
 }
 
@@ -1193,7 +1207,7 @@ note "Compacting moves blocks inside the file, so it writes to the SSD. Do it af
 
 # The rest happens on Windows. Offer to open that script, never by itself.
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [ -x "$SELF_DIR/windows/run-from-wsl.sh" ] && have powershell.exe; then
+if [ -x "$SELF_DIR/windows/run-from-wsl.sh" ] && [ -n "$POWERSHELL" ]; then
   hdr "Windows side"
   if [ "$DRY_RUN" -eq 1 ]; then
     note "Preview it with: windows/run-from-wsl.sh --dry-run"
