@@ -36,7 +36,7 @@ WSL2 ディストロのファイルシステムは、Windows 上の仮想ディ�
   ブロックを *トリム*（`fstrim`）し、そのあと Windows 側で VHDX を *圧縮* して
   はじめて減ります。
 
-`wsl-cleaner` は前者を一通り処理し、`fstrim` まで実行します。圧縮は WSL の
+`wsl-cleaner` は前者を処理し、`fstrim` も提案します。圧縮は WSL の
 シャットダウンが必要なため Windows 側の操作になります（§5）。
 
 > **Docker Desktop の注意:** Docker Desktop の WSL 統合を使う場合、イメージや
@@ -51,111 +51,145 @@ WSL2 ディストロのファイルシステムは、Windows 上の仮想ディ�
 ```bash
 ./wsl-cleaner.sh --dry-run   # まずはここから
 ./wsl-cleaner.sh             # 対話実行
-./wsl-cleaner.sh --yes       # 安全な階層を自動実行、それ以外は確認
+./wsl-cleaner.sh --yes       # 安全なカテゴリを自動実行、それ以外は確認
 ```
 
-各カテゴリは検出結果を表示し、`y/N` を尋ねます。`y` で実行、`n`（または Enter）
-でスキップです。`--dry-run` では確認は出ず、何も削除されません。`[dry-run]` の
-行で、実際に**何が起きるか**だけを確認できます。
+最初に全カテゴリを同時に測り、それぞれどれだけ空けられるかをグラフで表示します。
+
+```
+== What can be freed ==
+  safe  Old build output            ████████████████████████████  74.0 GiB
+  safe  Package caches              ███████▎····················  19.2 GiB
+  ask   Docker containers + images  ██▊·························   7.1 GiB
+  ask   Large folders in ~/.cache   ██████████████▏·············  37.4 GiB
+```
+
+そのあとカテゴリを順に処理します。*safe* は `y/N` を尋ねます（`--yes` なら自動で実行）。
+*ask* のうち中身が複数あるものは、大きい順に一覧を出すので番号で選びます。
+
+```
+  ? Remove which images? (e.g. 1 3-5, a = all, Enter = none)
+```
+
+`--dry-run` では質問は出ず、何も削除されません。`[dry-run]` の行で、実際に**何が
+起きるか**だけを確認できます。1 MiB 未満のカテゴリは省きます。
+
+端末がないとき（cron やパイプ）は、`--yes` を付けた場合の safe なカテゴリだけが
+動きます。
 
 ### スコープ: どのディレクトリを走査するか
 
-既定では `$HOME` を深さ 7 まで走査しますが、ツール内部のディレクトリは**除外**
+既定では `$HOME` を深さ 8 まで走査しますが、ツール内部のディレクトリは**除外**
 します。これにより、インストール済みツール（VS Code / Cursor サーバの拡張、
 パッケージマネージャのキャッシュ等）に属する `node_modules` や `.venv` を誤って
 削除しません。除外リストには `.cache`・`.cargo`・`.rustup`・`.npm`・`.local`・
-`.vscode-server`・`.cursor-server` などが含まれます。
+`.vscode-server`・`.cursor-server` などが含まれ、`$HOME` 直下の隠しフォルダも
+すべて除外します。例外は `~/.cache` と `~/.local/share` にある Cargo のビルド
+フォルダで、Cargo が書き込む目印のファイルで見分けます。
+
+### 「古い」の基準
+
+ビルドフォルダと、その隣のソースの両方が 14 日間（`WSL_CLEANER_STALE_DAYS`）変わって
+いなければ「古い」とみなします。`node_modules` では git の index の更新も見ます。
+古いビルド成果物は safe です。最近のものは別のカテゴリに一覧で出し、必ず尋ねます。
+`--yes` では消えません。
 
 追加の探索先（別ドライブのコード等）は `WSL_CLEANER_ROOTS` で加え、除外リストは
 `WSL_CLEANER_EXCLUDE` で調整できます。
 
-### 解放量サマリとプログレスバー
-
-開始時と終了時のディスク使用量を記録し、どれだけ解放できたかとプログレスバーを
-表示します。
-
-```
-  今回の解放量
-  使用: 100.0 GiB  →  88.0 GiB   (解放 12.0 GiB / 目標 20 GiB)
-  ███████████████████▏············  60%  目標 20 GiB に対して
-```
-
-バーは**解放量の目標**（`WSL_CLEANER_GOAL_GB`、既定 20 GiB）で **100%** に達し
-ます。これは健全なクリーンアップの「ちょうどよい」量で、達成すると緑色になります。
-マシンに合わせて `WSL_CLEANER_GOAL_GB=40` のように調整してください。`--dry-run`
-では削除しないためバーは 0% を表示します。
-
 ### 実行中の進み具合
 
-ディレクトリの検索、サイズの計測、削除に時間がかかるときは、今の処理を 1 行で表示します。
-対象の数が分かっているときはプログレスバー、分からないときはスピナーと経過時間です。
+計測中はカテゴリごとに 1 行を表示し、終わったものからチェックとサイズが付きます。
+削除中のバーは、これまでに増えた空き容量を表します。
 
 ```
-··●·  Looking for  0:04  node_modules
-▒▒    Removing  ███████▊··················  4/10  …me/you/app/node_modules
+  ✔ Package caches              ████████████████  19.2 GiB
+  ◉ Recent build output               ████              3s
+▒▒    Removing  ███████▊··················  4.1 GiB of 13.6 GiB  …me/you/app/target
 ```
 
-終わるまで何も出力しないコマンド（`docker system prune`、`npm cache clean`、`fstrim` など）は、
-実行中にスピナーを表示し、出力は終わってからまとめて表示します。
-端末で実行したときだけ動き、パイプやログ、CI には出ません。`NO_COLOR` を設定すると色を付けません。
+終わるまで何も出力しないコマンドは、スピナーと経過時間を表示し、出力は終わってから
+まとめて表示します。Windows Terminal では、全体の進捗がタブとタスクバーのボタンにも
+出ます。どれも端末で実行したときだけ動き、パイプやログ、CI には出ません。
+`NO_COLOR` を設定すると色を付けません。
+
+### まとめ
+
+最後に、カテゴリごとの解放量と所要時間を一覧にし、その下に `WSL_CLEANER_GOAL_GB`
+（既定 20 GiB）で 100% になるバーを出します。
+
+```
+== Done ==
+  ✔ Old build output            ████████████████  74.0 GiB  1:12
+  ✔ Package caches              ████▏···········  19.2 GiB  0:31
+  · Unused locales              skipped
+  2 of 3 done in 2:04
+```
+
+続けて Windows 側の `.vhdx` のサイズを読み取り（読み取りのみ）、圧縮で戻る容量の目安と、
+そのまま使えるコマンドを表示します（§5）。
 
 ### sudo: パスワード入力は1回だけ
 
-セクション 9（システム領域）では冒頭で **1回だけ** `sudo` を認証し、端末から
-直接パスワードを読み取ります。1回入力すれば以降のシステム操作は再入力なしで
-実行されます。これにより、「パイプにパスワードを奪われて、正しく入力したのに
-`sudo` が失敗したように見える」という分かりにくい不具合も回避します。
+`sudo` のパスワードは、必要な処理が最初に出てきたときに端末から 1 回だけ入力します。
 
 ---
 
 ## 3. 各カテゴリが掃除する内容
 
-| # | カテゴリ | 典型サイズ | 再生成方法 | リスク |
-|---|----------|--------------|----------------|------|
-| 1 | **ビルド成果物** — Rust `target/`、`.next`/`.nuxt`/`.turbo`/`.svelte-kit`/`.parcel-cache` | 最大級になりやすい | `cargo build`、各 JS ビルド | 低。次回ビルドが一度遅くなる程度。 |
-| 2 | **node_modules**（ロックファイル有） | 数 GB | `npm ci` / `pnpm i` / `bun i` | 低。ロックから再インストール。 |
-| 3 | **PM/ツールチェーンのキャッシュ** — cargo/uv/bun/pnpm/npm/go/pip、`.terraform` | 数 GB | 次回使用時に再取得 | 低。純粋なダウンロードキャッシュ。 |
-| 4 | **IDE サーバログ** — VS Code / Cursor の 2 日超のログ | 数十 MB | IDE が再作成 | 低。 |
-| 5 | **Docker** — 未使用イメージ + ビルドキャッシュ | 数 GB | 再ビルド / 再取得 | 低。名前付きボリュームは保持（`--volumes` なし）。 |
-| 6 | **Nix** — `nix store optimise` + `nix-collect-garbage` | 状況次第 | 再ビルド/再取得 | 低。生存 GC ルートは保持。 |
-| 7 | **Python 仮想環境** — `.venv`/`venv` | 各数 GB | `uv sync` / `pip install -r` | **中（同意制）**。使用中の環境かもしれず、再 DL が重い（torch/CUDA）。 |
-| 8 | **Git 再パック** — 100MB 超のリポで `git gc --aggressive` | 数十 MB | なし（その場で） | **中（同意制）**。安全（履歴書換なし）だが後述の注意あり。 |
+| 区分 | カテゴリ | 元に戻す方法 | 補足 |
+|------|----------|--------------|------|
+| safe | **古いビルド成果物**: Rust `target/`、`.next`、`.nuxt`、`.turbo`、`.svelte-kit`、`.parcel-cache`、`.mypy_cache`、`.ruff_cache`、`.pytest_cache` | 次のビルド | 14 日以上触っていないものだけ。 |
+| safe | **古い node_modules** | `npm ci` / `pnpm i` / `bun i` | ロックファイルがあり、14 日以上触っていないものだけ。 |
+| safe | **パッケージキャッシュ**: uv、npm（`_npx` も）、bun、pnpm、pip、Go、cargo registry、Nix のダウンロード | 再ダウンロード | ツール自身のコマンドがあればそれを使用。 |
+| safe | **エディタのサーバログ** | 自動で再作成 | VS Code / Cursor の 2 日より古いもの。 |
+| safe | **Docker のビルドキャッシュ** | 次の `docker build` | タグのないイメージも対象。コンテナとタグ付きイメージは残します。 |
+| safe | **Nix ストア** | 再ビルド / 再取得 | ガベージコレクションのあと `--optimise`。古い世代と使っていない direnv 環境は別に尋ねます。 |
+| ask | **Docker のコンテナとイメージ** | `docker pull` / ビルド | 停止中のコンテナと、どのコンテナも使っていないイメージ。選択式。 |
+| ask | **最近のビルド成果物** | 次のビルド | 作業中のものを丸ごと作り直すことになります。 |
+| ask | **プロジェクトの環境**: `.venv`、Lean の `.lake`、Terraform の provider | `uv sync`、`lake`、`terraform init` | 再取得が大きめ。マニフェストがないものには印が付きます。 |
+| ask | **`~/.cache` の大きなフォルダ** | ツールによる | 100 MiB 以上。Hugging Face のモデルは 1 つずつ表示。 |
+| ask | **古いバージョンのツール**: Claude Code、cursor-agent、エディタのサーバ、Orca のサーバ | 再インストール | 使用中のものは出ません。 |
+| ask | **Orca の worktree** | `git worktree add` | 下記を参照。 |
+| ask | **大きな Git リポジトリ** | 不要 | `.git` が 100 MiB を超えるものに `git gc`。 |
 
-**カテゴリ 1 — ビルド成果物。** Rust の `target/` が最も暴走しやすく、Tauri/GUI
-プロジェクト 1 つの `target/debug` が 10〜20 GB になることもあり、似たプロジェクト
-が 2 つあると依存のコンパイル結果が重複します。本スクリプトは兄弟に `Cargo.toml`
-がある場所で `cargo clean` を実行します（`cargo` が無ければディレクトリ削除に
-フォールバック）。
+**ビルド成果物。** 最も膨らみやすいのは Rust の `target/` です。`cargo clean` は使わず、
+フォルダそのものを削除します。共有の `target-dir` を設定していると、`cargo clean` は
+共有フォルダのほうを空にし、古いフォルダはそのまま残るためです。
 
-**カテゴリ 7 — 仮想環境。** どのプロジェクトを現在使っているかをスクリプトは
-判断できないため、同意制です。各 venv のサイズと、マニフェスト
-（`uv.lock`/`requirements.txt`/`pyproject.toml`/`Pipfile.lock`）の有無を表示し、
-再生成が保証されるかを示します。ML 環境（torch + CUDA ライブラリ）は数 GB で
-再ダウンロードも遅いので、休眠中のものだけを削除してください。
+**Docker。** 以前の版は `docker system prune -af` を実行していました。これは停止中の
+コンテナもすべて削除するので、ボリュームの外に書いたデータも一緒に消えます。いまは、
+選ばなくても消えるのはビルドキャッシュとタグのないイメージだけです。ボリュームは
+容量を知らせるだけで、削除しません。
 
-**カテゴリ 8 — git 再パック。** 通常の `git gc` は緩いオブジェクトを回収し
-再パックするだけで常に安全です。ただし、**大きなファイルをコミットして後で削除**
-したことでリポジトリが肥大化した場合、`gc` だけでは縮みません（その blob が
-まだ履歴から到達可能なため）。これを解消するには、リモートが既にクリーンなら
-`git clone` のやり直し、そうでなければ `git filter-repo`（**履歴の書き換え**）が
-必要です。本スクリプトはどちらも**自動では行いません** — 共有リポジトリの履歴を
-書き換えると他の人のクローンが壊れるためです。自分が管理するリポジトリに対して
-のみ、注意して手動で行ってください。
+**Orca の worktree。** [Orca](https://github.com/stablyai/orca) はタスクごとに git の
+worktree を `~/orca/workspaces` に作ります。コミットしていないファイルや、どのブランチ
+にもないコミットがあるものは、表示するだけで選べません。残りは `git worktree remove`
+（`--force` なし）で削除するので、ブランチとコミットは残ります。`.env` のように git が
+無視しているファイルは消えるため、ある場合は一覧に書きます。端末やエージェントが
+作業中のフォルダは飛ばします。消え残った `.orca-trash-*` も一覧に出します。
+
+**Git。** 通常の `git gc` は履歴を書き換えずに詰め直します。`--aggressive` は、全体を
+書き直すわりに効果が小さいので使いません。**大きなファイルをコミットして後で削除した**
+リポジトリは `gc` では縮みません。`git clone` のやり直しか、履歴を書き換える
+`git filter-repo` が必要で、本スクリプトはどちらも行いません。
 
 ---
 
 ## 4. システム階層（sudo）カテゴリ
 
-`sudo` が必要で OS 管理領域に触れます。それぞれ個別に `y/N` を尋ねます。
+`sudo` が必要で OS 管理領域に触れます。それぞれ個別に尋ねます。
 
-- **journal の縮小** — `journalctl --vacuum-size=200M`。古いログのみ削除。
-- **ディストロのパッケージキャッシュ** — Arch: `paccache -rk1`（各 1 版保持）
-  または `pacman -Sc`。Debian/Ubuntu: `apt-get clean` + `autoremove`。孤児
-  パッケージの削除も提案します。
-- **未使用ロケール** — `WSL_CLEANER_KEEP_LOCALES`（既定 `en C`。日本語なら
-  `"en ja C"`）の接頭辞以外の `/usr/share/locale/*` を削除します。パッケージ
+- **システムログとクラッシュダンプ** — `journalctl --vacuum-size=200M` と、
+  `/var/lib/systemd/coredump` のコアダンプ。
+- **ディストロのパッケージキャッシュ** — Arch: `paccache -rk1` と `-ruk0`
+  （インストール済みのものは 1 版だけ残す）。`pacman-contrib` がなければ `pacman -Sc`。
+  Debian/Ubuntu: `apt-get clean` + `autoremove`。孤児パッケージは一覧を見せてから尋ねます。
+- **未使用ロケール** — `WSL_CLEANER_KEEP_LOCALES`（既定は `en`、`C` と
+  `$LANG` の言語）の接頭辞以外の `/usr/share/locale/*` を削除します。パッケージ
   更新で復活するため、恒久化には `NoExtract` ルールが必要です（§6）。
-- **ext4 予約ブロック 5% → 1%** — `tune2fs -m 1 <ルートデバイス>`。大きな WSL
+- **ext4 予約ブロック 5% → 1%** — `tune2fs -m 1 <ルートデバイス>`。予約が
+  2% 以上のときだけ提案します。大きな WSL
   ルートディスクでは既定の 5% 予約が**数十 GB** の使えない領域になり得ます。1%
   へ下げるのはオンライン・非破壊のメタデータ変更で、*使える*空き容量が即座に
   増えます。これは**一度きり**の操作です（繰り返さないこと）。**`-m 0` は使わ
@@ -171,20 +205,30 @@ WSL2 ディストロのファイルシステムは、Windows 上の仮想ディ�
 
 ## 5. ホスト側: .vhdx の縮小
 
-クリーンアップと `fstrim` の実行後、**Windows** 側で次を行います。
+クリーンアップのあと、**Windows** 側で次を行います。すべてのディストロが止まるので、
+先に作業を保存してください。
 
 ```powershell
 wsl --shutdown
 
-# 推奨（モダンな WSL）: スパースモード。シャットダウン時に自動圧縮されます。
-wsl --manage <ディストロ名> --set-sparse true
-#   名前の確認:  wsl -l -v
-#   既にスパースなら false -> true で再最適化を強制。
+# WSL 2.9.8 以降。管理者権限は不要です。
+wsl --manage <ディストロ名> --compact
+#   名前の確認:      wsl -l -v
+#   新しい WSL にする: wsl --update
+```
 
-# 代替 A（Hyper-V あり）: 直接圧縮
+`--compact` はディストロを止め、マウントしていない状態でファイルシステムをトリムしてから
+ファイルを圧縮します。このトリムが重要です。WSL は ext4 を `discard` なしでマウントする
+ため、中で消したブロックは `.vhdx` 上では使用中のままで、圧縮だけではあまり縮みません。
+
+古い WSL では、スクリプトの `fstrim` を実行してから、管理者の PowerShell で次の
+どちらかを使います。
+
+```powershell
+# A: Hyper-V あり（Windows Pro）
 Optimize-VHD -Path "C:\path\to\ext4.vhdx" -Mode Full
 
-# 代替 B（Hyper-V 無し / Home エディション）: diskpart
+# B: Hyper-V なし
 diskpart
   select vdisk file="C:\path\to\ext4.vhdx"
   attach vdisk readonly
@@ -196,25 +240,28 @@ diskpart
 VHDX パスの探し方:
 
 ```powershell
-Get-ChildItem -Recurse $env:LOCALAPPDATA\Packages -Filter *.vhdx |
-  Select FullName,@{n='GB';e={[math]::Round($_.Length/1GB,1)}}
+Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss |
+  Get-ItemProperty | Select DistributionName, BasePath
 ```
 
-シャットダウン毎に自動化するには `%UserProfile%\.wslconfig` に追記します。
+**Docker Desktop:** `docker_data.vhdx` はディストロのディスクではないので、`--compact`
+では縮みません。Docker Desktop を終了し、このファイルに `Optimize-VHD` か `diskpart` を
+使ってください。
 
-```ini
-[experimental]
-sparseVhd=true
-```
+**頻度:** 圧縮はファイル内のブロックを移動するため、SSD への書き込みが発生します。
+定期実行ではなく、大きく掃除したあとに行うのがおすすめです。
 
-**Docker Desktop 利用者:** `docker_data.vhdx` にも同じ圧縮を行うか、Docker
-Desktop → Settings → Resources からディスクを回収してください。
+**スパースモードは近道になりません。** `.wslconfig` の `sparseVhd=true` が効くのは、
+設定後に作ったディストロだけです。既存のものに使う `--set-sparse true` は、
+[データ破損](https://github.com/microsoft/WSL/issues/13075) のおそれから一時無効になり、
+その後は実験的機能の扱いです。スパースにしたファイルは `Optimize-VHD` の妨げになることも
+あります。このガイドは以前どちらも勧めていましたが、取りやめました。
 
 ---
 
 ## 6. 予防策
 
-- **Cargo の target ディレクトリ共有**（スクリプトのカテゴリ 11 で提案）。全ての
+- **Cargo の target ディレクトリ共有**（スクリプトが提案）。全ての
   Rust ビルドを 1 つのディレクトリに向け、プロジェクトごとの依存重複を防ぎます。
   ```toml
   # ~/.cargo/config.toml
@@ -229,41 +276,46 @@ Desktop → Settings → Resources からディスクを回収してください
   NoExtract = usr/share/doc/*
   NoExtract = usr/share/man/*
   ```
-- **`.wslconfig` の `sparseVhd=true` を有効化**（§5）。シャットダウン時に解放
-  済み容量が自動的に Windows へ返ります。
 - **定期的なキャッシュ prune** — *キャッシュのみ*（破壊的な `rm` は含めない）の
   手順を週次で実行。例として systemd user timer や cron で:
   ```
-  uv cache prune; bun pm cache rm; npm cache clean --force; go clean -cache; nix-collect-garbage; docker system prune -af
+  uv cache prune; npm cache clean --force; go clean -cache; nix-collect-garbage; docker buildx prune -af
   ```
+  `docker system prune -af` は停止中のコンテナも消すので、ここでは使わないでください。
+- **Orca の worktree でフォルダを共有** — リポジトリの `orca.yaml` に
+  `worktree.sharedDirectories` を書くと、大きなフォルダが worktree ごとに複製されません。
+  終わった worktree は Orca 自身でも片付けられます（Settings → Workspace Cleanup）。
 
 ---
 
 ## 7. 安全設計と保証
 
-- **`y/N` なしには何も削除しません**（`--yes` の場合を除く。それも再生成可能な
-  キャッシュ・成果物の「安全」階層のみ）。
+- **答えないかぎり何も削除しません**（`--yes` の場合を除く。それも safe のカテゴリのみ）。
+- **使用中のものは削除しません。** 削除の前に、実行中のプロセスがその中のファイルを
+  開いていないか、そこで作業していないかを確認します。
 - **`--dry-run` は一切書き込みません** — 削除も設定変更もしません。
 - **ツール内部ディレクトリは走査から除外**され、インストール済みツールの
   同梱 `node_modules`/`venv` が削除されることはありません。
 - **node_modules はロックファイルがある場合のみ削除** — 再現可能な再インストール
   を保証します。
-- **名前付き Docker ボリュームは保持**（`--volumes` を渡しません）。
-- **git 履歴は決して書き換えません。** 通常の可逆な `git gc` のみを提案します。
+- **Docker ボリュームは削除しません。** コンテナは選んだものだけです。
+- **未保存の作業がある worktree は選べません。** ブランチは必ず残ります。
+- **git 履歴は決して書き換えません。** 通常の `git gc` のみを提案します。
 - **無いツールはエラーにせずスキップ** — 環境に応じて緩やかに動作します。
 
 ---
 
 ## 8. トラブルシューティング
 
-- **「ゲストの空きは増えたのに `.vhdx` が縮まない。」** ホスト側手順を省略して
-  います。`fstrim` → `wsl --shutdown` → 圧縮/スパース化（§5）を実行してください。
+- **「ゲストの空きは増えたのに `.vhdx` が縮まない。」** ホスト側手順（§5）を省略して
+  います。
   それでも縮まず Docker Desktop を使っているなら、対象の VHDX を間違えています
   — `docker_data.vhdx` も圧縮してください。
 - **`Optimize-VHD` が使えない。** Windows Home / Hyper-V 無しの環境です。
-  `wsl --manage --set-sparse true` か `diskpart` の `compact vdisk` を使ってください。
-- **`sudo` が拒否/不在。** システム階層カテゴリは自動的にスキップし、手動実行用の
-  コマンドを表示します。
+  `wsl --manage <ディストロ名> --compact` か `diskpart` の `compact vdisk` を使ってください。
+- **`sudo` が拒否/不在。** システム階層のカテゴリをスキップします。
+- **`uv cache clean` がエラーで終わる。** 別の uv が 1 分以上キャッシュを使っています。
+  それを終了してから、もう一度実行してください。
 - **クリーンアップ後にプロジェクトの再ビルドが遅い。** 想定内です — ビルド
   キャッシュを消したためです。トレードオフなので、Cargo の target 共有 +
   `sccache`（§6）で緩和してください。

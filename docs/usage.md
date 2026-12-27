@@ -35,9 +35,8 @@ it does **not** shrink when you delete files. So there are two distinct numbers:
   drops after you *trim* freed blocks (`fstrim`) and then *compact* the VHDX
   from Windows.
 
-`wsl-cleaner` handles the first number end-to-end and takes you up to `fstrim`;
-the compaction is a Windows-side action (§5) because it requires WSL to be shut
-down.
+`wsl-cleaner` handles the first number and offers `fstrim`; the compaction is a
+Windows-side action (§5) because it requires WSL to be shut down.
 
 > **Docker Desktop note:** if you use Docker Desktop's WSL integration, its
 > images/volumes live in a **separate** `docker_data.vhdx` (often under
@@ -51,114 +50,151 @@ down.
 ```bash
 ./wsl-cleaner.sh --dry-run   # always start here
 ./wsl-cleaner.sh             # interactive
-./wsl-cleaner.sh --yes       # auto-run safe tiers, prompt for the rest
+./wsl-cleaner.sh --yes       # auto-run safe categories, ask for the rest
 ```
 
-Each category prints its findings, then asks `y/N`. Answer `y` to run it, `n`
-(or Enter) to skip. Under `--dry-run`, no prompt appears and nothing is deleted —
-you just see the `[dry-run]` lines showing exactly what *would* happen.
+First everything is measured at once, and a chart shows how much each category
+could free:
+
+```
+== What can be freed ==
+  safe  Old build output            ████████████████████████████  74.0 GiB
+  safe  Package caches              ███████▎····················  19.2 GiB
+  ask   Docker containers + images  ██▊·························   7.1 GiB
+  ask   Large folders in ~/.cache   ██████████████▏·············  37.4 GiB
+```
+
+Then the categories come one after another. *safe* ones ask `y/N` (or run by
+themselves with `--yes`). *ask* ones that hold several things list them, largest
+first, and you answer with numbers:
+
+```
+  ? Remove which images? (e.g. 1 3-5, a = all, Enter = none)
+```
+
+Under `--dry-run` no question appears and nothing is deleted; the `[dry-run]`
+lines show what *would* happen. Categories with less than 1 MiB are left out.
+
+Without a terminal (cron, a pipe) only `--yes` does anything, and only for the
+safe categories.
 
 ### Scope: which directories are scanned
 
-By default the script scans `$HOME` down to a depth of 7, but **prunes**
+By default the script scans `$HOME` down to a depth of 8, but **prunes**
 tool-internal directories so it never deletes a `node_modules` or `.venv` that
 belongs to an installed tool (VS Code/Cursor server extensions, package-manager
 caches, etc.). The prune list includes `.cache`, `.cargo`, `.rustup`, `.npm`,
-`.local`, `.vscode-server`, `.cursor-server`, and more.
+`.local`, `.vscode-server`, `.cursor-server`, and more, plus every hidden folder
+directly under `$HOME`. The one exception is Cargo build folders in `~/.cache` and
+`~/.local/share`, which are recognised by the marker file Cargo writes into them.
+
+### What counts as old
+
+A build folder is *old* when neither it nor the sources next to it changed in the
+last 14 days (`WSL_CLEANER_STALE_DAYS`). For `node_modules` the git index counts
+too. Old build output is in the safe tier. Recent build output is listed in a
+category of its own, always asks, and is never removed by `--yes`.
 
 Add extra roots (e.g. code on another drive) with `WSL_CLEANER_ROOTS`, and
 adjust the prune list with `WSL_CLEANER_EXCLUDE`.
 
-### Reclaim summary & progress bar
-
-The script records disk usage at the start and end, then prints how much was
-freed and a progress bar:
-
-```
-  Reclaimed this run
-  used: 100.0 GiB  ->  88.0 GiB   (freed 12.0 GiB, goal 20 GiB)
-  ███████████████████▏············  60%  toward 20 GiB goal
-```
-
-The bar reaches **100% at the reclaim goal** (`WSL_CLEANER_GOAL_GB`, default
-20 GiB) — the "just-right" amount for a healthy cleanup — and turns green once
-you hit it. Set the goal to match your machine, e.g. `WSL_CLEANER_GOAL_GB=40`.
-Under `--dry-run` the bar shows 0% (nothing was deleted).
-
 ### Progress while it runs
 
-Searching for directories, measuring them and removing them show one line about
-the current step: a bar when the number of items is known, a spinner with the
-elapsed time when it is not.
+While measuring there is one row per category, with a tick and the size as soon as
+it is done. While deleting, the bar shows how much space has been gained so far:
 
 ```
-··●·  Looking for  0:04  node_modules
-▒▒    Removing  ███████▊··················  4/10  …me/you/app/node_modules
+  ✔ Package caches              ████████████████  19.2 GiB
+  ◉ Recent build output               ████              3s
+▒▒    Removing  ███████▊··················  4.1 GiB of 13.6 GiB  …me/you/app/target
 ```
 
-Commands that print nothing until they are done (`docker system prune`,
-`npm cache clean`, `fstrim` and so on) run behind a spinner, and their output is
-printed afterwards. The line appears only on a terminal, never in pipes, logs or
-CI. `NO_COLOR` removes the colours.
+Commands that print nothing until they are done run behind a spinner with the
+elapsed time, and their output is printed afterwards. In Windows Terminal the
+overall progress also appears on the tab and the taskbar button. All of this is
+shown only on a terminal, never in pipes, logs or CI. `NO_COLOR` removes the
+colours.
+
+### Summary
+
+At the end every category gets a line with the space it freed and the time it
+took, followed by a bar that is full at `WSL_CLEANER_GOAL_GB` (default 20 GiB):
+
+```
+== Done ==
+  ✔ Old build output            ████████████████  74.0 GiB  1:12
+  ✔ Package caches              ████▏···········  19.2 GiB  0:31
+  · Unused locales              skipped
+  2 of 3 done in 2:04
+```
+
+Then the script reads the size of the `.vhdx` files from Windows (read-only) and
+prints how much compacting should give back, with the exact commands (§5).
 
 ### sudo: one password prompt
 
-Section 9 (system areas) authenticates `sudo` **once** at its start, reading
-your password directly from the terminal. Enter it a single time and all the
-system-level steps run without re-prompting. This also avoids a subtle failure
-mode where a piped command could swallow the password and make `sudo` appear to
-"fail" even though you typed it correctly.
+`sudo` asks for the password once, from the terminal, when the first step that
+needs it runs.
 
 ---
 
 ## 3. What each category cleans
 
-| # | Category | Typical size | Regenerated by | Risk |
-|---|----------|--------------|----------------|------|
-| 1 | **Build artifacts** — Rust `target/`, `.next`/`.nuxt`/`.turbo`/`.svelte-kit`/`.parcel-cache` | often the largest | `cargo build`, your JS build | Low. Next build is slower once. |
-| 2 | **node_modules** (lockfile present) | GBs | `npm ci` / `pnpm i` / `bun i` | Low. Reinstalled from lockfile. |
-| 3 | **PM/toolchain caches** — cargo/uv/bun/pnpm/npm/go/pip caches, `.terraform` | GBs | re-downloaded on next use | Low. Pure download caches. |
-| 4 | **IDE server logs** — VS Code / Cursor remote logs >2 days | MBs | recreated by the IDE | Low. |
-| 5 | **Docker** — unused images + build cache | GBs | rebuilt / repulled | Low. Named volumes kept (no `--volumes`). |
-| 6 | **Nix** — `nix store optimise` + `nix-collect-garbage` | varies | rebuilt/refetched | Low. Live GC roots retained. |
-| 7 | **Python virtualenvs** — `.venv`/`venv` | GBs each | `uv sync` / `pip install -r` | **Medium — opt-in.** May be an active env; heavy re-download (torch/CUDA). |
-| 8 | **Git repack** — `git gc --aggressive` on repos >100MB | MBs | n/a (in-place) | **Medium — opt-in.** Safe (no history rewrite), but see note below. |
+| Tier | Category | How it comes back | Notes |
+|------|----------|-------------------|-------|
+| safe | **Old build output**: Rust `target/`, `.next`, `.nuxt`, `.turbo`, `.svelte-kit`, `.parcel-cache`, `.mypy_cache`, `.ruff_cache`, `.pytest_cache` | next build | Untouched for 14+ days only. |
+| safe | **Old node_modules** | `npm ci` / `pnpm i` / `bun i` | Only with a lockfile, and untouched for 14+ days. |
+| safe | **Package caches**: uv, npm (`_npx` too), bun, pnpm, pip, Go, cargo registry, Nix downloads | downloaded again | Uses the tool's own command where there is one. |
+| safe | **Editor server logs** | recreated | VS Code / Cursor, older than 2 days. |
+| safe | **Docker build cache** | next `docker build` | Untagged images as well. Containers and tagged images stay. |
+| safe | **Nix store** | rebuilt or fetched | Garbage collection, then `--optimise`. Old generations and unused direnv environments are separate questions. |
+| ask | **Docker containers + images** | `docker pull` / build | Stopped containers, then images no container uses. You pick. |
+| ask | **Recent build output** | next build | A full rebuild of something you are working on. |
+| ask | **Project environments**: `.venv`, Lean `.lake`, Terraform providers | `uv sync`, `lake`, `terraform init` | Large downloads. Marked when no manifest is there. |
+| ask | **Large folders in `~/.cache`** | depends on the tool | 100 MiB and up. Hugging Face models are listed one by one. |
+| ask | **Old tool versions**: Claude Code, cursor-agent, editor servers, Orca's server | reinstall | The ones in use are not listed. |
+| ask | **Orca workspaces** | `git worktree add` | See below. |
+| ask | **Large Git repositories** | not needed | `git gc` where `.git` is over 100 MiB. |
 
-**Category 1 — build artifacts.** Rust `target/` directories are the most common
-runaway: a single Tauri/GUI project's `target/debug` can be 10–20 GB, and two
-similar projects duplicate their compiled dependencies. The script runs
-`cargo clean` where a sibling `Cargo.toml` exists (falling back to removing the
-dir if `cargo` isn't installed).
+**Build output.** Rust `target/` directories are the most common runaway. The
+script removes the folder itself instead of calling `cargo clean`: with a shared
+`target-dir` configured, `cargo clean` empties the shared folder and leaves the old
+one where it is.
 
-**Category 7 — virtualenvs.** These are opt-in because the script can't know
-which project you're actively working on. It shows each venv's size and whether
-a manifest (`uv.lock`/`requirements.txt`/`pyproject.toml`/`Pipfile.lock`) exists
-so regeneration is guaranteed. ML environments (torch + CUDA libraries) are
-multi-GB and slow to re-download — delete only dormant ones.
+**Docker.** Earlier versions ran `docker system prune -af`, which also removes every
+stopped container and with it whatever the container wrote outside a volume. Now
+only the build cache and untagged images go without a choice. Volumes are only
+mentioned, never removed.
 
-**Category 8 — git repack.** A plain `git gc` reclaims loose objects and repacks,
-which is always safe. However, if a repo bloated because **large files were
-committed and later deleted**, `gc` alone won't shrink it — those blobs are still
-reachable from history. Fixing that requires either a fresh `git clone` (if the
-remote is already clean) or `git filter-repo` (a **history rewrite**). This
-script deliberately does **neither** automatically — rewriting history on a
-shared repository breaks everyone else's clones. Do that manually, with care,
-only on repos you control.
+**Orca workspaces.** [Orca](https://github.com/stablyai/orca) makes one git worktree
+per task under `~/orca/workspaces`. Worktrees with uncommitted files, or with commits
+that no branch holds, are shown but cannot be picked. The rest is removed with
+`git worktree remove` (never `--force`), so branches and commits stay. Ignored files
+in a worktree, such as an `.env`, are lost, and the list says so when there are any.
+Folders that a terminal or an agent is working in are skipped. Leftover
+`.orca-trash-*` folders are listed too.
+
+**Git.** A plain `git gc` repacks without rewriting history. `--aggressive` is not
+used, since it rewrites every pack for little gain. If a repository is large because
+**big files were committed and later deleted**, `gc` cannot help: that takes a fresh
+clone or `git filter-repo`, which rewrites history. The script does neither.
 
 ---
 
 ## 4. System-level (sudo) category
 
-These need `sudo` and touch OS-managed areas. Each is a separate `y/N`.
+These need `sudo` and touch OS-managed areas. Each asks separately.
 
-- **journal vacuum** — `journalctl --vacuum-size=200M`. Drops old logs only.
-- **distro package cache** — Arch: `paccache -rk1` (keeps 1 version each) or
-  `pacman -Sc`; Debian/Ubuntu: `apt-get clean` + `autoremove`. Also offers to
-  remove orphan packages.
+- **system logs + crash dumps** — `journalctl --vacuum-size=200M`, and the core
+  dumps in `/var/lib/systemd/coredump`.
+- **distro package cache** — Arch: `paccache -rk1` and `-ruk0` (one version of each
+  installed package stays) or `pacman -Sc` without `pacman-contrib`; Debian/Ubuntu:
+  `apt-get clean` + `autoremove`. Orphan packages are listed before you are asked.
 - **unused locales** — prunes `/usr/share/locale/*` except the prefixes in
-  `WSL_CLEANER_KEEP_LOCALES` (default `en C`; set `"en ja C"` for Japanese).
+  `WSL_CLEANER_KEEP_LOCALES` (default: `en`, `C` and the language in your `$LANG`).
   Reinstalled on package upgrades unless you add a `NoExtract` rule (see §6).
-- **ext4 reserved blocks 5% → 1%** — `tune2fs -m 1 <root-device>`. On a large
+- **ext4 reserved blocks 5% → 1%** — `tune2fs -m 1 <root-device>`, offered only
+  while the reserve is 2% or more. On a large
   WSL root disk the default 5% root reserve can be **tens of GB** of unusable
   space. Lowering it to 1% is an online, non-destructive metadata change that
   immediately increases *available* free space. This is a **one-time** action —
@@ -175,20 +211,31 @@ These need `sudo` and touch OS-managed areas. Each is a separate `y/N`.
 
 ## 5. Host-side: shrinking the .vhdx
 
-After running the cleanup and the `fstrim` step, do this from **Windows**:
+After the cleanup, do this from **Windows**. It stops every distro, so save your
+work first.
 
 ```powershell
 wsl --shutdown
 
-# Preferred (modern WSL): sparse mode; the disk self-compacts on shutdown.
-wsl --manage <DistroName> --set-sparse true
+# WSL 2.9.8 or later. No admin rights needed.
+wsl --manage <DistroName> --compact
 #   list names with:  wsl -l -v
-#   already sparse? toggle false -> true to force a re-optimise.
+#   get a newer WSL:  wsl --update
+```
 
-# Alternative A (Hyper-V present): direct compaction
+`--compact` stops the distro, trims its filesystem while nothing is mounted, and
+then compacts the file. That matters: WSL mounts ext4 without `discard`, so blocks
+freed inside are still marked as used in the `.vhdx`, and compacting alone gives
+back little.
+
+On an older WSL, run the script's `fstrim` step, then one of these in an admin
+PowerShell:
+
+```powershell
+# A: with Hyper-V (Windows Pro)
 Optimize-VHD -Path "C:\path\to\ext4.vhdx" -Mode Full
 
-# Alternative B (no Hyper-V / Home edition): diskpart
+# B: without Hyper-V
 diskpart
   select vdisk file="C:\path\to\ext4.vhdx"
   attach vdisk readonly
@@ -200,25 +247,28 @@ diskpart
 Find the VHDX path:
 
 ```powershell
-Get-ChildItem -Recurse $env:LOCALAPPDATA\Packages -Filter *.vhdx |
-  Select FullName,@{n='GB';e={[math]::Round($_.Length/1GB,1)}}
+Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss |
+  Get-ItemProperty | Select DistributionName, BasePath
 ```
 
-Make it automatic on every shutdown — add to `%UserProfile%\.wslconfig`:
+**Docker Desktop:** its `docker_data.vhdx` is not a distro disk, so `--compact` does
+not reach it. Quit Docker Desktop and use `Optimize-VHD` or `diskpart` on that file.
 
-```ini
-[experimental]
-sparseVhd=true
-```
+**How often:** compacting moves blocks inside the file, so it writes to the SSD. Do
+it after a large cleanup rather than on a schedule.
 
-**Docker Desktop users:** repeat the compaction for `docker_data.vhdx`, or use
-Docker Desktop → Settings → Resources to reclaim its disk.
+**Sparse mode is not a shortcut.** `sparseVhd=true` in `.wslconfig` only applies to
+distros created after it was set. For existing ones `--set-sparse true` was switched
+off for a while because of possible
+[data corruption](https://github.com/microsoft/WSL/issues/13075) and is marked
+experimental since. A sparse file can also get in the way of `Optimize-VHD`. This
+guide recommended both earlier; it no longer does.
 
 ---
 
 ## 6. Prevention
 
-- **Shared Cargo target dir** (offered by the script, category 11). Point every
+- **Shared Cargo target dir** (offered by the script). Point every
   Rust build at one directory so dependencies aren't duplicated per project:
   ```toml
   # ~/.cargo/config.toml
@@ -234,28 +284,32 @@ Docker Desktop → Settings → Resources to reclaim its disk.
   NoExtract = usr/share/doc/*
   NoExtract = usr/share/man/*
   ```
-- **Enable `sparseVhd=true`** in `.wslconfig` (see §5) so freed space returns to
-  Windows automatically on shutdown.
 - **Periodic cache prune** — schedule the *cache-only* steps (never destructive
   `rm`) weekly, e.g. a systemd user timer or cron running:
   ```
-  uv cache prune; bun pm cache rm; npm cache clean --force; go clean -cache; nix-collect-garbage; docker system prune -af
+  uv cache prune; npm cache clean --force; go clean -cache; nix-collect-garbage; docker buildx prune -af
   ```
+  Avoid `docker system prune -af` here: it removes stopped containers too.
+- **Share folders between Orca worktrees** — `worktree.sharedDirectories` in a
+  repository's `orca.yaml` keeps large folders from being copied into every
+  worktree. Orca can also clean up finished ones: Settings → Workspace Cleanup.
 
 ---
 
 ## 7. Safety model & guarantees
 
-- **Nothing is deleted without a `y/N`** (except under `--yes`, and only for the
-  "safe" tiers of regenerable caches/artifacts).
+- **Nothing is deleted without an answer** (except under `--yes`, and only in the
+  "safe" categories).
+- **Nothing in use is deleted.** Before removing a folder the script checks whether a
+  running process has a file open in it or works in it.
 - **`--dry-run` performs zero writes** — no deletions, no config edits.
 - **Tool-internal directories are pruned** from the scan, so an installed
   tool's vendored `node_modules`/`venv` is never removed.
 - **node_modules are removed only when a lockfile exists**, guaranteeing a
   reproducible reinstall.
-- **Named Docker volumes are preserved** (the script never passes `--volumes`).
-- **Git history is never rewritten.** Only a plain, reversible `git gc` is
-  offered.
+- **Docker volumes are never removed**, and containers only when you pick them.
+- **Worktrees with unsaved work cannot be picked**, and branches always stay.
+- **Git history is never rewritten.** Only a plain `git gc` is offered.
 - **Missing tools are skipped**, not errored — the script degrades gracefully.
 
 ---
@@ -263,13 +317,13 @@ Docker Desktop → Settings → Resources to reclaim its disk.
 ## 8. Troubleshooting
 
 - **"Guest freed space but the `.vhdx` didn't shrink."** You skipped the
-  host-side step. Run `fstrim`, then `wsl --shutdown`, then compact/set-sparse
-  (§5). If it *still* won't shrink and you use Docker Desktop, you're likely
+  host-side step (§5). If it *still* won't shrink and you use Docker Desktop, you're likely
   looking at the wrong VHDX — compact `docker_data.vhdx` as well.
 - **`Optimize-VHD` is unavailable.** You're on Windows Home / without Hyper-V.
-  Use `wsl --manage --set-sparse true` or the `diskpart compact vdisk` path.
-- **`sudo` is denied / not present.** The system-level category self-skips and
-  prints the commands so you can run them manually.
+  Use `wsl --manage <DistroName> --compact` or the `diskpart compact vdisk` path.
+- **`sudo` is denied / not present.** The system-level categories are skipped.
+- **`uv cache clean` ends with an error.** Another uv process held the cache for more
+  than a minute. Close it and run the script again.
 - **A project rebuild is slow after cleanup.** Expected — you removed its build
   cache. This is the trade-off; use the shared Cargo target dir + `sccache`
   (§6) to soften it.
