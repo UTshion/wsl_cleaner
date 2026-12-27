@@ -13,14 +13,22 @@ tool automates the cleanup and walks you through the compaction.
 
 ## Highlights
 
-- **Safe by default** — every category asks `y/N` before touching anything.
+- **Measures first** — every category is measured at the same time, then a chart
+  shows where the space is before the first question.
+- **Safe by default** — every category asks before touching anything. What you may
+  still need (containers, images, virtualenvs, models, recent builds) is picked
+  item by item, and folders a running process has open are skipped.
 - **`--dry-run`** — preview exactly what would run; deletes nothing.
 - **Portable** — no hardcoded paths; discovers work under `$HOME` and skips
   tool-internal dirs (`.cache`, `.cargo`, IDE servers, …). Runs on any WSL2 distro.
 - **Idempotent** — re-run any time; missing targets are skipped.
-- **Targets the real offenders** — Rust `target/` dirs, `node_modules`,
-  framework build caches, package-manager caches, Docker, Nix, journal,
-  distro package cache, unused locales, and the ext4 5% reserved-block waste.
+- **Targets the real offenders** — Rust `target/` dirs (shared ones in `~/.cache`
+  and `~/.local/share` too), `node_modules`, package-manager caches, Docker, large
+  folders in `~/.cache`, old tool versions, finished [Orca](https://github.com/stablyai/orca)
+  worktrees, Nix, logs, the distro package cache and unused locales.
+- **Shows what it is doing** — a live row per category while measuring, a bar by
+  bytes freed while deleting, progress on the Windows Terminal tab and taskbar
+  button, and a closing checklist with the size and time of each step.
 
 ## Quick start
 
@@ -36,7 +44,7 @@ cd wsl_cleaner
 
 # 3. From Windows, actually shrink the disk (the script prints this too):
 #    wsl --shutdown
-#    wsl --manage <DistroName> --set-sparse true
+#    wsl --manage <DistroName> --compact      # WSL 2.9.8 or later
 ```
 
 ## Options
@@ -44,7 +52,7 @@ cd wsl_cleaner
 | Flag | Effect |
 |------|--------|
 | `--dry-run` | Preview only. No deletion, no config changes. |
-| `--yes`, `-y` | Auto-run the *safe* tiers (regenerable caches/artifacts); still prompts for everything else. |
+| `--yes`, `-y` | Auto-run the *safe* categories (old build output, caches); still asks for everything else. |
 | `--include-cuda` | Also offer to remove a system CUDA toolkit (`/opt/cuda`). Off by default. |
 | `--help`, `-h` | Show usage. |
 
@@ -53,30 +61,33 @@ cd wsl_cleaner
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `WSL_CLEANER_ROOTS` | `$HOME` | Colon-separated extra dirs to scan for projects. |
-| `WSL_CLEANER_KEEP_LOCALES` | `en C` | Space-separated locale prefixes to keep. e.g. `"en ja C"`. |
+| `WSL_CLEANER_STALE_DAYS` | `14` | Projects untouched for this many days count as old. Only old build output is removed by `--yes`. |
+| `WSL_CLEANER_NIX_KEEP_DAYS` | `14` | Nix generations older than this are offered for removal. |
+| `WSL_CLEANER_ORCA_ROOT` | `~/orca/workspaces` | Where Orca keeps its worktrees. |
+| `WSL_CLEANER_KEEP_LOCALES` | `en C` and your `$LANG` | Space-separated locale prefixes to keep. e.g. `"en ja C"`. |
 | `WSL_CLEANER_EXCLUDE` | (built-in list) | Space-separated dir basenames to never descend into. |
 | `WSL_CLEANER_GOAL_GB` | `20` | Reclaim goal in GiB. The end-of-run progress bar reaches 100% at this much freed. |
 
-At the start and end the script prints how much was reclaimed and a progress
-bar that fills as you approach the goal — so a good cleanup visibly hits 100%.
-When system (sudo) steps run, you enter your password **once** at the start of
-that section.
+At the end the script prints how much was reclaimed and a bar that fills as you
+approach the goal. `sudo` asks for your password once, when the first step that
+needs it runs.
 
 ```bash
-# Japanese user, also scanning an extra code dir:
-WSL_CLEANER_KEEP_LOCALES="en ja C" WSL_CLEANER_ROOTS="$HOME:/mnt/d/code" ./wsl-cleaner.sh
+# Also scan an extra code dir, and count projects as old after 30 days:
+WSL_CLEANER_STALE_DAYS=30 WSL_CLEANER_ROOTS="$HOME:$HOME/work" ./wsl-cleaner.sh
 ```
 
 ## ⚠️ Important
 
 Freeing space **inside** the guest does **not** shrink the Windows `.vhdx` by
 itself. You must run the host-side steps the script prints at the end
-(`fstrim` → `wsl --shutdown` → compact / `--set-sparse`). If you use Docker
-Desktop's WSL integration, its data lives in a **separate** `docker_data.vhdx`
-that must be compacted too.
+(`wsl --shutdown`, then compact). It reads the size of the `.vhdx` from Windows and
+tells you how much compacting should give back. Docker Desktop keeps its data in a
+**separate** `docker_data.vhdx` that must be compacted too.
 
-The script never rewrites git history and never removes named Docker volumes.
-Anything risky (virtualenvs, CUDA, git repacks) is opt-in per category.
+The script never rewrites git history and never removes Docker volumes. Stopped
+containers, images, virtualenvs, worktrees and CUDA are never removed without
+your choice, not even with `--yes`.
 
 ## Documentation
 
@@ -85,13 +96,14 @@ Anything risky (virtualenvs, CUDA, git repacks) is opt-in per category.
 ## Requirements
 
 Bash, coreutils, `findmnt`, and `sudo` for the system-level steps. Optional
-tools are used only when present (`cargo`, `uv`, `bun`, `pnpm`, `npm`, `go`,
-`pip`, `docker`, `nix`, `git`, `paccache`, `tune2fs`).
+tools are used only when present (`uv`, `pnpm`, `npm`, `go`,
+`docker`, `nix`, `git`, `paccache`, `tune2fs`).
 
 ## Credits
 
-Progress bar and spinner frames are ported from
-[cli-kit](https://github.com/benjilx/cli-kit) (MIT, © 2026 Ben Gordon).
+The progress bar, the spinners and the layouts of the live table, the chart and the
+closing checklist are ported from [cli-kit](https://github.com/benjilx/cli-kit)
+(MIT, © 2026 Ben Gordon). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## License
 

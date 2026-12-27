@@ -1,34 +1,41 @@
 #!/usr/bin/env bash
 #
-# wsl-cleaner.sh — Reclaim disk space on a WSL2 Linux distro (interactive, category-confirmed)
+# wsl-cleaner.sh — Reclaim disk space on a WSL2 Linux distro (measure first, then confirm)
 #
-# Frees regenerable build artifacts and package/tooling caches, tidies system
-# areas, then trims freed blocks so the Windows .vhdx can be compacted.
+# Measures everything that can be freed, shows it as a chart, cleans category by
+# category, then trims freed blocks so the Windows .vhdx can be compacted.
 #
 # Design goals:
-#   - Safe by default: every category asks y/N before touching anything.
+#   - Safe by default: every category asks y/N before touching anything, and
+#     what may still be needed is picked item by item.
+#   - Nothing in use is deleted: folders that a running process has open are
+#     skipped, and recently used build output is never removed by --yes.
 #   - Portable: no hardcoded project paths; discovers work under $HOME (and any
 #     extra roots you pass via WSL_CLEANER_ROOTS). Runs on any WSL2 distro.
 #   - Idempotent: re-running is safe; missing targets are skipped.
 #   - Transparent: --dry-run shows exactly what would run, deletes nothing.
 #
 # Usage:
-#   ./wsl-cleaner.sh                 # interactive, category-by-category
+#   ./wsl-cleaner.sh                 # measure, then confirm category by category
 #   ./wsl-cleaner.sh --dry-run       # preview only (no deletion)
 #   ./wsl-cleaner.sh --yes           # auto-run "safe" tiers; still prompts for the rest
 #   ./wsl-cleaner.sh --include-cuda  # also offer to remove a system CUDA toolkit
 #   ./wsl-cleaner.sh --help
 #
 # Environment overrides:
-#   WSL_CLEANER_ROOTS="/path/a:/path/b"   # extra dirs to scan for projects
-#                                         # (default: $HOME)
-#   WSL_CLEANER_KEEP_LOCALES="en ja C"    # locale prefixes to keep (default: en C)
+#   WSL_CLEANER_ROOTS="/path/a:/path/b"   # dirs to scan for projects (default: $HOME)
+#   WSL_CLEANER_STALE_DAYS=14             # untouched for this long = "stale" (default: 14)
+#   WSL_CLEANER_NIX_KEEP_DAYS=14          # offer to drop older Nix generations (default: 14)
+#   WSL_CLEANER_KEEP_LOCALES="en ja C"    # locale prefixes to keep
+#                                         # (default: en, C and your own $LANG)
+#   WSL_CLEANER_EXCLUDE="a b"             # folder names to never descend into
+#   WSL_CLEANER_ORCA_ROOT=/path           # Orca workspaces (default: ~/orca/workspaces)
+#   WSL_CLEANER_GOAL_GB=20                # the closing bar is full at this much freed
 #
 # NOTE: This only increases FREE space inside the guest. To actually shrink the
-#       Windows .vhdx you must run the host-side steps printed at the end
-#       (fstrim -> wsl --shutdown -> compact / set-sparse).
+#       Windows .vhdx you must run the host-side steps printed at the end.
 #
-# License: MIT. See LICENSE.
+# License: MIT. See LICENSE. Parts ported from cli-kit: see THIRD_PARTY_NOTICES.md.
 #
 set -uo pipefail
 
@@ -43,7 +50,8 @@ for arg in "$@"; do
     --yes|-y)  ASSUME_YES=1 ;;
     --include-cuda) INCLUDE_CUDA=1 ;;
     -h|--help)
-      grep -E '^#( |$)' "$0" | sed 's/^# \{0,1\}//'
+      # the comment block at the top, up to the first line that is not a comment
+      awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"
       exit 0 ;;
     *) echo "Unknown argument: $arg" >&2; exit 2 ;;
   esac
@@ -52,16 +60,25 @@ done
 # ---------- config (overridable via env) ----------
 # Roots to scan for regenerable project artifacts. Colon-separated. Default: $HOME.
 IFS=':' read -r -a SCAN_ROOTS <<< "${WSL_CLEANER_ROOTS:-$HOME}"
-# Locale prefixes to keep when pruning /usr/share/locale.
-read -r -a KEEP_LOCALES <<< "${WSL_CLEANER_KEEP_LOCALES:-en C}"
+# Locale prefixes to keep when pruning /usr/share/locale. The language you use
+# is always part of the default.
+_lang="${LC_ALL:-${LANG:-}}"; _lang="${_lang%%[_.@]*}"
+case "$_lang" in en|C|POSIX) _lang= ;; esac
+read -r -a KEEP_LOCALES <<< "${WSL_CLEANER_KEEP_LOCALES:-en C $_lang}"
 # Max depth when searching for project artifact dirs.
-FIND_DEPTH=7
+FIND_DEPTH=8
+STALE_DAYS="${WSL_CLEANER_STALE_DAYS:-14}"
+NIX_KEEP_DAYS="${WSL_CLEANER_NIX_KEEP_DAYS:-14}"
 # Reclaim goal in GiB — the progress bar hits 100% at this much freed.
 # "A good result fills the bar." Override with WSL_CLEANER_GOAL_GB.
 GOAL_GB="${WSL_CLEANER_GOAL_GB:-20}"
+for v in "$STALE_DAYS" "$NIX_KEEP_DAYS" "$GOAL_GB"; do
+  case "$v" in ''|*[!0-9]*) echo "Not a whole number: '$v' (check the WSL_CLEANER_* variables)" >&2; exit 2 ;; esac
+done
 # Directory basenames to never descend into (tool internals, caches, VCS, mounts).
 # These hold vendored node_modules / venvs that belong to installed tools, not
-# your projects — deleting them breaks the tool. Override with WSL_CLEANER_EXCLUDE.
+# your projects — deleting them breaks the tool. Hidden folders directly under
+# $HOME are skipped as well. Override with WSL_CLEANER_EXCLUDE.
 IFS=' ' read -r -a PRUNE_NAMES <<< "${WSL_CLEANER_EXCLUDE:-\
 .cache .bun .cargo .rustup .npm .pnpm-store .local .config .vscode-server \
 .cursor-server .cursor .vscode .nvm .rye .tenv .m2 .gradle .ollama \
@@ -75,38 +92,86 @@ else
   c_reset=; c_bold=; c_grn=; c_ylw=; c_cyn=; c_dim=; c_red=
 fi
 say()  { printf '%s\n' "$*"; }
+# para <text> [color] — a paragraph, broken between words on a terminal.
+para() {
+  local l w=400
+  [ "$LIVE" -eq 1 ] && w=$(( $(term_cols) - 3 ))
+  while IFS= read -r l; do printf '  %s%s%s\n' "${2:-}" "$l" "$c_reset"; done < <(printf '%s\n' "$1" | fold -s -w "$w")
+}
+note() { para "$*" "$c_dim"; }
 hdr()  { printf '\n%s== %s ==%s\n' "$c_bold$c_cyn" "$*" "$c_reset"; }
 ok()   { printf '  %s[ok]%s %s\n'   "$c_grn" "$c_reset" "$*"; }
 skip() { printf '  %s[--]%s %s\n'   "$c_dim" "$c_reset" "$*"; }
 warn() { printf '  %s[!]%s %s\n'    "$c_ylw" "$c_reset" "$*"; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
+has_tty() { { : </dev/tty; } 2>/dev/null; }
 disk_line() { df -h / | awk 'NR==2{printf "used %s / free %s (%s)\n",$3,$4,$5}'; }
-size_of()   { [ -e "$1" ] && spin searching "Measuring" "$1" du -sh "$1" 2>/dev/null | cut -f1 || echo "-"; }
-
 # Used space on / in KiB (portable via POSIX df -k).
 disk_used_kb() { df -k / | awk 'NR==2{print $3}'; }
 
-# Bar and spinner frames follow "smooth", "searching" and "compacting" from
-# cli-kit (https://github.com/benjilx/cli-kit, MIT, (c) 2026 Ben Gordon).
+# Human-readable size from KiB.
+hkb() {
+  awk -v k="${1:-0}" 'BEGIN{
+    if (k>=1048576)   printf "%.1f GiB", k/1048576;
+    else if (k>=1024) printf "%.0f MiB", k/1024;
+    else              printf "%d KiB", k;
+  }'
+}
+clock() { printf '%d:%02d' $(( $1 / 60 )) $(( $1 % 60 )); }
+# $HOME -> ~
+tilde() { case "$1" in "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;; *) printf '%s' "$1" ;; esac; }
+
+# du in KiB for all paths together, 0 if missing.
+du_kb() {
+  local p list=()
+  for p in "$@"; do [ -n "$p" ] && [ -e "$p" ] && list+=("$p"); done
+  [ "${#list[@]}" -gt 0 ] || { echo 0; return; }
+  du -skc -- "${list[@]}" 2>/dev/null | awk 'END{print $1+0}'
+}
+
+# Scan results and lists live here. Scans run in the background, so what they
+# find is passed on in files.
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/wsl-cleaner.XXXXXX") || exit 1
+
+# ---------- progress display ----------
+# Bar and spinner frames follow "smooth", "searching" and "compacting", the
+# rows of the measuring table follow "parallel", and the closing list follows
+# "steps", all from cli-kit (https://github.com/benjilx/cli-kit, MIT,
+# (c) 2026 Ben Gordon). See THIRD_PARTY_NOTICES.md.
 BAR_PART=("" "▏" "▎" "▍" "▌" "▋" "▊" "▉")
 # shellcheck disable=SC2034  # used by name in spin
 SPIN_searching=("●···" "·●··" "··●·" "···●" "···●" "··●·" "·●··" "●···")
 # shellcheck disable=SC2034
 SPIN_compacting=("░░░░" "░░░░" "▒░░ " "▒░░ " "▒▒  " "▒▒  " "▓░  " "▓░  " "█   " "█   " "█   ")
+ROW_SPIN=("◌" "○" "◎" "◉" "●" "◉" "◎" "○")
 
 # The progress line is drawn on fd 3, so it stays visible inside $(...) and
 # when a command's own stderr is redirected. Never in pipes, logs or CI.
 exec 3>&2
 LIVE=0
 [ -t 1 ] && [ -t 2 ] && [ -z "${CI:-}" ] && [ "${TERM:-dumb}" != dumb ] && LIVE=1
-STEP=0; STEPS=0   # item <STEP> of <STEPS>; the line gets a bar when STEPS > 1
+STEP=0; STEPS=0            # item <STEP> of <STEPS>; the line gets a bar when STEPS > 1
+GOAL_KB=0; GOAL_FROM=0     # when set, the bar shows KiB freed since GOAL_FROM instead
+
+term_cols() { local c; c=$(stty size <&3 2>/dev/null | cut -d' ' -f2); [ "${c:-0}" -gt 0 ] || c=80; echo "$c"; }
+term_rows() { local r; r=$(stty size <&3 2>/dev/null | cut -d' ' -f1); [ "${r:-0}" -gt 0 ] || r=24; echo "$r"; }
+
+# Progress on the tab and the taskbar button of Windows Terminal, so that a long
+# run can be followed from another window. taskbar <percent>, or nothing to clear.
+taskbar() {
+  [ "$LIVE" -eq 1 ] && [ -n "${WT_SESSION:-}" ] || return 0
+  if [ $# -eq 0 ]; then printf '\e]9;4;0;0\a' >&3; else printf '\e]9;4;1;%d\a' "$1" >&3; fi
+}
 
 # bar <value> <max> <width> — proportional bar with 1/8-character steps.
 bar() {
   local val="$1" max="$2" width="$3" n i=0 out="" rest=""
+  [ "$width" -gt 0 ] || return 0
   [ "$max" -gt 0 ] || max=1
+  [ "$val" -gt 0 ] || val=0
   n=$(( val * width * 8 / max )); [ "$n" -gt $(( width * 8 )) ] && n=$(( width * 8 ))
+  [ "$val" -gt 0 ] && [ "$n" -eq 0 ] && n=1
   while [ "$i" -lt $(( n / 8 )) ]; do out+="█"; i=$(( i + 1 )); done
   if [ $(( n % 8 )) -gt 0 ]; then out+="${BAR_PART[$(( n % 8 ))]}"; i=$(( i + 1 )); fi
   while [ "$i" -lt "$width" ]; do rest+="·"; i=$(( i + 1 )); done
@@ -125,6 +190,16 @@ fit() {
   printf '…%s' "$t"
 }
 
+# item <text before> <label> <columns> — one line of a list. "name  (remark)"
+# puts the remark on a line of its own when both do not fit, so neither is lost.
+item() {
+  local name="${2%%  (*}" extra=""
+  [ "$name" != "$2" ] && extra="(${2#*  (}"
+  if [ "${#2}" -le "$3" ]; then printf '%s%s%s%s%s\n' "$1" "$name" "$c_dim" "${extra:+  $extra}" "$c_reset"; return; fi
+  printf '%s%s\n' "$1" "$(fit "$name" "$3")"
+  [ -z "$extra" ] || printf '%s\n' "$extra" | fold -s -w $(( $3 + 18 )) | sed "s/^/         $c_dim/; s/\$/$c_reset/"
+}
+
 # spin <searching|compacting> <label> <detail> <command...>
 # Runs the command (in a subshell) with a progress line once it takes longer
 # than 0.3 s. Returns the command's status.
@@ -132,25 +207,34 @@ spin() {
   local kind="$1" label="$2" detail="$3"; shift 3
   if [ "$LIVE" -eq 0 ]; then ( "$@" ); return; fi
   local -n frames="SPIN_$kind"
-  local pid rc i=0 cols count="" t0=$SECONDS
+  local pid rc i=0 cols w=0 count="" d t0=$SECONDS freed=0
   # A background job ignores Ctrl+C by default; the command must still get it.
   { trap - INT; "$@"; } 3>&- &
   pid=$!
   while [ "$i" -lt 15 ] && kill -0 "$pid" 2>/dev/null; do i=$(( i + 1 )); sleep 0.02; done
   if kill -0 "$pid" 2>/dev/null; then
-    cols=$(stty size <&3 2>/dev/null | cut -d' ' -f2); [ "${cols:-0}" -gt 0 ] || cols=80
-    if [ "$STEPS" -gt 1 ]; then
-      i=$(( cols - ${#label} - 30 )); [ "$i" -gt 26 ] && i=26; [ "$i" -lt 8 ] && i=8
-      count="$c_cyn$(bar $(( STEP - 1 )) "$STEPS" "$i")$c_reset  $STEP/$STEPS"
-      detail=$(fit "$detail" $(( cols - ${#label} - i - 2 * ${#STEPS} - 13 )))
-    else
-      detail=$(fit "$detail" $(( cols - ${#label} - 18 )))
-    fi
+    cols=$(term_cols)
+    w=$(( cols - ${#label} - 40 )); [ "$w" -gt 26 ] && w=26; [ "$w" -lt 8 ] && w=0
     i=0
     while kill -0 "$pid" 2>/dev/null; do
-      [ "$STEPS" -gt 1 ] || count=$(printf '%d:%02d' $(( (SECONDS - t0) / 60 )) $(( (SECONDS - t0) % 60 )))
+      if [ "$GOAL_KB" -gt 0 ]; then
+        # real progress: how much the disk has gained so far
+        if [ $(( i % 5 )) -eq 0 ]; then
+          freed=$(( GOAL_FROM - $(disk_used_kb) )); [ "$freed" -lt 0 ] && freed=0
+          [ "$freed" -gt "$GOAL_KB" ] && freed=$GOAL_KB
+          count="$(hkb "$freed") of $(hkb "$GOAL_KB")"
+          [ "$w" -gt 0 ] && count="$c_cyn$(bar "$freed" "$GOAL_KB" "$w")$c_reset  $count"
+          d=$(( w + 24 ))
+        fi
+      elif [ "$STEPS" -gt 1 ]; then
+        count="$STEP/$STEPS"
+        [ "$w" -gt 0 ] && count="$c_cyn$(bar $(( STEP - 1 )) "$STEPS" "$w")$c_reset  $count"
+        d=$(( w + 3 + 2 * ${#STEPS} ))
+      else
+        count=$(clock $(( SECONDS - t0 ))); d=${#count}
+      fi
       printf '\r\e[2K%s%s%s  %s  %s  %s%s%s' "$c_cyn" "${frames[$(( i % ${#frames[@]} ))]}" "$c_reset" \
-        "$label" "$count" "$c_dim" "$detail" "$c_reset" >&3
+        "$label" "$count" "$c_dim" "$(fit "$detail" $(( cols - ${#label} - d - 11 )))" "$c_reset" >&3
       i=$(( i + 1 )); sleep 0.1
     done
     printf '\r\e[2K' >&3
@@ -159,15 +243,17 @@ spin() {
   return "$rc"
 }
 
-# Clear the progress line and stop what spin started.
-_stop() {
+# Whatever happens: stop what was started, clear the line, show the cursor.
+_cleanup() {
   local j; j=$(jobs -p)
   # shellcheck disable=SC2086
   [ -n "$j" ] && kill $j 2>/dev/null
-  [ "$LIVE" -eq 1 ] && printf '\r\e[2K' >&3
-  printf '\n'; warn "interrupted."
-  exit "$1"
+  [ "$LIVE" -eq 1 ] && printf '\r\e[2K\e[?25h' >&3
+  taskbar
+  rm -rf -- "$WORK"
 }
+_stop() { printf '\n'; warn "interrupted."; exit "$1"; }
+trap _cleanup EXIT
 trap '_stop 130' INT
 trap '_stop 143' TERM
 
@@ -184,30 +270,104 @@ draw_bar() {
   printf '  %s%s%s %3d%%  %s\n' "$col" "$(bar "$pct" 100 32)" "$c_reset" "$pct" "$label"
 }
 
-# Category confirmation. With --yes, "safe" categories auto-run; others always ask.
-# usage: confirm_category "title" <safe|ask>
-confirm_category() {
-  local title="$1" kind="${2:-ask}"
+# ---------- asking ----------
+RAN=0   # set to 1 when the current category did something
+
+# confirm "title" <safe|ask> — with --yes, "safe" runs by itself; "ask" always asks.
+confirm() {
+  local title="$1" kind="${2:-ask}" ans
   if [ "$DRY_RUN" -eq 1 ]; then
-    printf '%s[dry-run]%s %s -> preview only\n' "$c_ylw" "$c_reset" "$title"
+    printf '  %s[dry-run]%s %s -> preview only\n' "$c_ylw" "$c_reset" "$title"
     return 0
   fi
-  if [ "$ASSUME_YES" -eq 1 ] && [ "$kind" = "safe" ]; then
-    printf '%s[--yes]%s %s -> auto\n' "$c_grn" "$c_reset" "$title"
-    return 0
+  if [ "$ASSUME_YES" -eq 1 ] && [ "$kind" = safe ]; then
+    printf '  %s[--yes]%s %s -> auto\n' "$c_grn" "$c_reset" "$title"
+    RAN=1; return 0
   fi
-  local ans
-  printf '%s?%s Run "%s"? [y/N] ' "$c_ylw" "$c_reset" "$title"
+  if ! has_tty; then skip "needs an answer, but there is no terminal: $title"; return 1; fi
+  printf '  %s?%s %s? [y/N] ' "$c_ylw" "$c_reset" "$title"
   read -r ans </dev/tty || return 1
-  [[ "$ans" =~ ^[Yy]$ ]]
+  [[ "$ans" =~ ^[Yy]$ ]] || { skip "skipped"; return 1; }
+  RAN=1
 }
 
+# pick "question" <file> — the file has one line per item: <KiB>\t<label>\t<id>.
+# Shows them largest first and asks which to remove. PICKED gets the ids.
+PICKED=(); PICKED_KB=0
+pick() {
+  local q="$1" n=0 max=0 kb label id ans tok a b i lw=200 show=25 rows=() ids=() kbs=()
+  PICKED=(); PICKED_KB=0
+  while IFS=$'\t' read -r kb label id; do
+    [ -n "$id" ] || continue
+    rows+=("$label"); ids+=("$id"); kbs+=("$kb"); n=$(( n + 1 ))
+    [ "$kb" -gt "$max" ] && max=$kb
+  done < <(sort -t$'\t' -k1,1nr "$2")
+  [ "$n" -gt 0 ] || { skip "nothing found"; return 1; }
+  [ "$LIVE" -eq 1 ] && lw=$(( $(term_cols) - 30 ))
+  i=0
+  while [ "$i" -lt "$n" ] && [ "$i" -lt "$show" ]; do
+    item "$(printf '  %3d  %s%s%s %9s' $(( i + 1 )) "$c_cyn" "$(bar "${kbs[$i]}" "$max" 10)" "$c_reset" "$(hkb "${kbs[$i]}")")  " \
+      "${rows[$i]}" "$lw"
+    i=$(( i + 1 ))
+  done
+  [ "$n" -gt "$show" ] && note "... and $(( n - show )) smaller ones"
+  if [ "$DRY_RUN" -eq 1 ]; then warn "[dry-run] would ask which of these to remove"; return 1; fi
+  if ! has_tty; then skip "needs an answer, but there is no terminal"; return 1; fi
+  printf '  %s?%s %s (e.g. 1 3-5, a = all, Enter = none) ' "$c_ylw" "$c_reset" "$q"
+  read -r ans </dev/tty || return 1
+  case "$ans" in
+    '') skip "skipped"; return 1 ;;
+    a|A|all) ans="1-$n" ;;
+  esac
+  local -A want=()
+  for tok in ${ans//,/ }; do
+    if [[ "$tok" =~ ^([0-9]{1,6})(-([0-9]{1,6}))?$ ]]; then
+      a=$(( 10#${BASH_REMATCH[1]} )); b=$(( 10#${BASH_REMATCH[3]:-${BASH_REMATCH[1]}} ))
+      if [ "$a" -ge 1 ] && [ "$b" -le "$n" ] && [ "$a" -le "$b" ]; then
+        while [ "$a" -le "$b" ]; do want[$a]=1; a=$(( a + 1 )); done
+        continue
+      fi
+    fi
+    warn "not in the list: $tok. Nothing was removed."; return 1
+  done
+  for (( i = 1; i <= n; i++ )); do
+    [ -n "${want[$i]:-}" ] || continue
+    PICKED+=("${ids[$(( i - 1 ))]}"); PICKED_KB=$(( PICKED_KB + kbs[i - 1] ))
+  done
+  RAN=1
+}
+
+# ---------- removing ----------
+# Files and folders that running processes have open, listed once per category.
+_open_paths() {
+  find /proc/[0-9]*/cwd /proc/[0-9]*/exe /proc/[0-9]*/fd -maxdepth 1 -type l -printf '%l\n' 2>/dev/null
+  awk '$6 ~ /^\// {print $6}' /proc/[0-9]*/maps 2>/dev/null
+}
+in_use() {
+  [ -f "$WORK/open" ] || _open_paths 2>/dev/null | sort -u > "$WORK/open"
+  D="$1" awk 'BEGIN { d = ENVIRON["D"] } $0 == d || index($0, d "/") == 1 { f = 1; exit } END { exit !f }' "$WORK/open"
+}
+
+# rm_path <path> — with the checks that every removal must pass.
 rm_path() {
-  local p="$1"
-  if [ ! -e "$p" ]; then skip "not present: $p"; return; fi
-  local sz; sz=$(size_of "$p")
-  if [ "$DRY_RUN" -eq 1 ]; then warn "[dry-run] would remove ($sz): $p"; return; fi
-  spin compacting "Removing" "$p" rm -rf -- "$p" && ok "removed ($sz): $p"
+  local p="$1" kb="${2:-}"
+  # an absolute path at least two levels deep, and never $HOME or a parent of it
+  case "$p" in /*/*) ;; *) warn "refusing to remove: $p"; return 1 ;; esac
+  case "$HOME/" in "${p%/}"/*) warn "refusing to remove: $p"; return 1 ;; esac
+  if [ ! -e "$p" ] && [ ! -L "$p" ]; then skip "not present: $(tilde "$p")"; return; fi
+  [ -n "$kb" ] || kb=$(du_kb "$p")
+  if in_use "$p"; then skip "in use, kept ($(hkb "$kb")): $(tilde "$p")"; return; fi
+  if [ "$DRY_RUN" -eq 1 ]; then warn "[dry-run] would remove ($(hkb "$kb")): $(tilde "$p")"; return; fi
+  if spin compacting "Removing" "$(tilde "$p")" rm -rf -- "$p"; then ok "removed ($(hkb "$kb")): $(tilde "$p")"
+  else warn "could not remove all of: $(tilde "$p")"; fi
+}
+# rm_all <total KiB> <path...> — one bar over all of them, by how much is freed.
+rm_all() {
+  local total="$1" p; shift
+  rm -f "$WORK/open"
+  GOAL_KB=$total; GOAL_FROM=$(disk_used_kb)
+  for p in "$@"; do rm_path "$p"; done
+  GOAL_KB=0
 }
 
 run_cmd() {
@@ -217,45 +377,683 @@ run_cmd() {
 }
 
 # run_quiet <command...> — run_cmd for commands that say nothing until they are
-# done: a spinner while they run, then their output.
+# done: a spinner while they run, then the last lines of their output.
 run_quiet() {
-  if [ "$DRY_RUN" -eq 1 ] || [ "$LIVE" -eq 0 ]; then run_cmd "$@"; return; fi
+  if [ "$DRY_RUN" -eq 1 ]; then run_cmd "$@"; return; fi
   # sudo may have to ask for the password again; leave it the terminal then
   if [ "$1" = sudo ] && ! sudo -n true 2>/dev/null; then run_cmd "$@"; return; fi
   say "  ${c_dim}\$ $*${c_reset}"
   local out rc
   out=$(spin compacting "Running" "$*" "$@" 2>&1); rc=$?
-  [ -n "$out" ] && printf '%s\n' "$out"
+  [ -n "$out" ] && printf '%s\n' "$out" | tail -n 4 | sed 's/^/    /'
+  [ "$rc" -eq 0 ] || warn "exit code $rc: $1"
   return "$rc"
 }
 
-# find over all scan roots, pruning tool-internal/cache dirs first.
-# Usage: find_roots <find-expr...>   e.g. find_roots -type d -name target -prune
-find_roots() {
-  local r
-  # Build a prune clause: ( -name X -o -name Y ... ) -prune -o <user-expr> -print
-  local prune=( '(' )
-  local first=1 n
-  for n in "${PRUNE_NAMES[@]}"; do
-    [ "$first" -eq 1 ] && first=0 || prune+=( -o )
-    prune+=( -name "$n" )
+# sudo asks for the password once, from the terminal, when it is first needed.
+# (Reading via </dev/tty avoids the "password typed but sudo failed" problem
+#  when the script's stdin is a pipe or process substitution.)
+SUDO_STATE=""
+need_sudo() {
+  [ "$DRY_RUN" -eq 1 ] && return 0
+  sudo -n true 2>/dev/null && return 0
+  [ "$SUDO_STATE" = no ] && { skip "sudo not available"; return 1; }
+  # shellcheck disable=SC2024  # sudo itself reads the password here
+  if have sudo && has_tty && sudo -v </dev/tty; then return 0; fi
+  SUDO_STATE=no; warn "sudo unavailable or auth failed; skipping."; return 1
+}
+
+CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+
+# ================================================================
+# Projects: one walk over the scan roots, shared by several categories
+# ================================================================
+# Cargo writes this signature line into target/CACHEDIR.TAG.
+CARGO_TAG="created by cargo"
+
+# True if <dir> has files (build output and .git left out) changed in STALE_DAYS.
+_src_recent() {
+  [ -n "$(find "$1" -maxdepth 4 \
+      \( -name node_modules -o -name target -o -name .next -o -name .nuxt -o -name .turbo \
+         -o -name .svelte-kit -o -name .parcel-cache -o -name .git -o -name .lake -o -name .venv \
+         -o -name venv -o -name .direnv -o -name '.*_cache' \) -prune \
+      -o -type f -mtime -"$STALE_DAYS" -print -quit 2>/dev/null)" ]
+}
+# True if the git index of the repository around <dir> changed in STALE_DAYS
+# (checkout, commit, add). Works in linked worktrees too.
+_git_recent() {
+  local idx
+  idx=$(git -C "$1" rev-parse --path-format=absolute --git-path index 2>/dev/null) || return 1
+  [ -f "$idx" ] && [ -n "$(find "$idx" -mtime -"$STALE_DAYS" -print 2>/dev/null)" ]
+}
+# True if anything was written into <build dir> in STALE_DAYS.
+_dir_recent() { [ -n "$(find "$1" -maxdepth 5 -type f -mtime -"$STALE_DAYS" -print -quit 2>/dev/null)" ]; }
+_state() { if "$@"; then echo recent; else echo stale; fi; }
+_target_recent() { _dir_recent "$1" || _src_recent "$2"; }
+_project_recent() { _src_recent "$1" || _git_recent "$1"; }
+
+# A lockfile next to package.json, or in a parent folder (workspaces keep one
+# lockfile at the top). Prints nothing; true if there is one.
+_has_lock() {
+  local d="$1" f
+  [ -f "$d/package.json" ] || return 1
+  while [ "$d" != / ] && [ "$d" != "$HOME" ]; do
+    for f in package-lock.json npm-shrinkwrap.json pnpm-lock.yaml bun.lock bun.lockb yarn.lock; do
+      [ -f "$d/$f" ] && return 0
+    done
+    [ -e "$d/.git" ] && return 1
+    d=$(dirname "$d")
   done
-  prune+=( ')' -prune -o )
+  return 1
+}
+
+# Cargo build folders outside the projects: a shared target-dir, or the ones a
+# tool keeps for itself in ~/.cache and ~/.local/share. Often the largest of all.
+_shared_targets() {
+  local t
+  find "$CACHE_HOME" "$HOME/.local/share" -maxdepth 4 \( -name uv -o -name huggingface -o -name node_modules -o -name Trash \) -prune \
+    -o -type f -name CACHEDIR.TAG -print 2>/dev/null | while IFS= read -r t; do
+    grep -qs "$CARGO_TAG" "$t" && printf '%s\n' "${t%/*}"
+  done
+  [ -n "${CARGO_TARGET_DIR:-}" ] && grep -qs "$CARGO_TAG" "$CARGO_TARGET_DIR/CACHEDIR.TAG" && printf '%s\n' "$CARGO_TARGET_DIR"
+}
+
+_walk() {
+  local r n prune=( '(' )
+  for n in "${PRUNE_NAMES[@]}"; do prune+=( -name "$n" -o ); done
   for r in "${SCAN_ROOTS[@]}"; do
-    [ -d "$r" ] && find "$r" -maxdepth "$FIND_DEPTH" "${prune[@]}" "$@" -print 2>/dev/null
+    [ -d "$r" ] || continue
+    local hidden=( -path "$HOME/go/pkg" )
+    # hidden folders directly under $HOME belong to tools, not to projects
+    [ "${r%/}" = "$HOME" ] && hidden+=( -o -path "$HOME/.*" )
+    find "${r%/}" -xdev -maxdepth "$FIND_DEPTH" "${prune[@]}" "${hidden[@]}" ')' -prune \
+      -o -type d \( -name target -o -name node_modules -o -name .next -o -name .nuxt -o -name .turbo \
+           -o -name .parcel-cache -o -name .svelte-kit -o -name .mypy_cache -o -name .ruff_cache \
+           -o -name .pytest_cache -o -name .venv -o -name venv -o -name .lake -o -name .terraform \
+           -o -name .git -o -name .direnv \) -prune -print \
+      -o -type f -name CACHEDIR.TAG -print 2>/dev/null
   done
 }
 
-# rm_path for everything in FOUND
-rm_found() {
-  local p
-  STEP=0; STEPS=${#FOUND[@]}
-  for p in ${FOUND[@]+"${FOUND[@]}"}; do STEP=$(( STEP + 1 )); rm_path "$p"; done
-  STEPS=0
+# What each found folder is: <kind>\t<stale|recent>\t<path>. Only folders that
+# can be positively identified are listed.
+_classify() {
+  local p base par
+  while IFS= read -r p; do
+    base=${p##*/}; par=${p%/*}
+    case "$base" in
+      target)
+        [ -f "$par/Cargo.toml" ] || grep -qs "$CARGO_TAG" "$p/CACHEDIR.TAG" || continue
+        printf 'build\t%s\t%s\n' "$(_state _target_recent "$p" "$par")" "$p" ;;
+      CACHEDIR.TAG)   # a cargo build folder with another name (CARGO_TARGET_DIR)
+        [ "${par##*/}" != target ] || continue
+        grep -qs "$CARGO_TAG" "$p" || continue
+        printf 'build\t%s\t%s\n' "$(_state _dir_recent "$par")" "$par" ;;
+      .next|.nuxt|.turbo|.parcel-cache|.svelte-kit)
+        [ -f "$par/package.json" ] || continue
+        printf 'build\t%s\t%s\n' "$(_state _project_recent "$par")" "$p" ;;
+      .mypy_cache|.ruff_cache|.pytest_cache)
+        printf 'build\t%s\t%s\n' "$(_state _dir_recent "$p")" "$p" ;;
+      node_modules)
+        _has_lock "$par" || continue
+        printf 'node\t%s\t%s\n' "$(_state _project_recent "$par")" "$p" ;;
+      .venv|venv)
+        [ -f "$p/pyvenv.cfg" ] || continue
+        printf 'env\t%s\t%s\n' "$(_state _project_recent "$par")" "$p" ;;
+      .lake)
+        [ -f "$par/lake-manifest.json" ] || continue
+        printf 'env\t%s\t%s\n' "$(_state _project_recent "$par")" "$p" ;;
+      .terraform)     # only the plugins: the rest holds the backend and workspace
+        [ -d "$p/providers" ] && printf 'env\t%s\t%s\n' "$(_state _project_recent "$par")" "$p/providers" ;;
+      .git) printf 'git\t-\t%s\n' "$p" ;;
+      .direnv) printf 'direnv\t%s\t%s\n' "$(_state _dir_recent "$p")" "$p" ;;
+    esac
+  done < <(_walk)
+  while IFS= read -r p; do
+    [ -n "$p" ] && printf 'build\t%s\t%s\n' "$(_state _dir_recent "$p")" "$p"
+  done < <(_shared_targets)
 }
 
-# exec, so that stopping the job stops cargo itself. Only through spin (subshell).
-cargo_clean() { cd "$1" && exec cargo clean >/dev/null 2>&1; }
+# Writes $WORK/projects: <kind>\t<state>\t<KiB>\t<path>. The sizes are measured
+# four at a time.
+scan_projects() {
+  _classify | sort -u > "$WORK/projects.found"
+  cut -f3 "$WORK/projects.found" | tr '\n' '\0' | xargs -0 -r -P 4 -n 4 du -sk -- 2>/dev/null > "$WORK/projects.size"
+  awk -F'\t' -v OFS='\t' 'NR==FNR { s[$2] = $1; next } ($3 in s) { print $1, $2, s[$3], $3 }' \
+    "$WORK/projects.size" "$WORK/projects.found" > "$WORK/projects.tmp"
+  mv "$WORK/projects.tmp" "$WORK/projects"
+}
+# projects <kind regex> <state regex> — lines of <KiB>\t<label>\t<path>, waits for the walk
+projects() {
+  while [ ! -f "$WORK/projects" ]; do sleep 0.1; done
+  awk -F'\t' -v OFS='\t' -v k="^($1)\$" -v s="^($2)\$" -v h="$HOME/" \
+    '$1 ~ k && $2 ~ s { l = $4; if (index(l, h) == 1) l = "~/" substr(l, length(h) + 1); print $3, l, $4 }' "$WORK/projects"
+}
+sum_kb() { awk -F'\t' '{ s += $1 } END { printf "%d", s }'; }
+# rm_list <file of KiB\tlabel\tpath>
+rm_list() {
+  local paths=()
+  mapfile -t paths < <(sort -t$'\t' -k1,1nr "$1" | cut -f3)
+  rm_all "$(sum_kb < "$1")" ${paths[@]+"${paths[@]}"}
+}
+
+# ================================================================
+# Categories. add_cat <key> <tier> <where> <name> <description>
+#   tier   safe (regenerable, --yes runs it) or ask (always asks)
+#   where  the disk that gains the space: wsl, docker or - (none)
+#   scan_<key> prints the KiB that could be freed; run_<key> asks and cleans
+# ================================================================
+KEYS=(); declare -A TIER WHERE NAME DESC SIZE RESULT FREED TOOK
+add_cat() { KEYS+=("$1"); TIER[$1]=$2; WHERE[$1]=$3; NAME[$1]=$4; DESC[$1]=$5; SIZE[$1]=0; RESULT[$1]=none; FREED[$1]=0; TOOK[$1]=0; }
+
+# ---------------- safe ----------------
+add_cat build safe wsl "Old build output" \
+  "Rust target/, .next, .turbo, .mypy_cache ... of projects untouched for $STALE_DAYS+ days; rebuilt on the next build"
+scan_build() { projects build stale > "$WORK/build"; sum_kb < "$WORK/build"; }
+run_build() { confirm "Remove $(wc -l < "$WORK/build") old build folders" safe && rm_list "$WORK/build"; }
+
+add_cat node safe wsl "Old node_modules" \
+  "projects untouched for $STALE_DAYS+ days that have a lockfile; restore with npm ci / pnpm i / bun i"
+scan_node() { projects node stale > "$WORK/node"; sum_kb < "$WORK/node"; }
+run_node() { confirm "Remove $(wc -l < "$WORK/node") old node_modules" safe && rm_list "$WORK/node"; }
+
+add_cat caches safe wsl "Package caches" \
+  "uv, npm, bun, pnpm, pip, Go, cargo, Nix downloads; fetched again when needed"
+UV_DIR="${UV_CACHE_DIR:-$CACHE_HOME/uv}"
+GO_BUILD="${GOCACHE:-$CACHE_HOME/go-build}"
+GO_MOD="${GOMODCACHE:-${GOPATH:-$HOME/go}/pkg/mod}"
+scan_caches() {
+  du_kb "$UV_DIR" "$HOME/.npm/_cacache" "$HOME/.npm/_npx" "$HOME/.bun/install/cache" "$CACHE_HOME/pip" "$GO_BUILD" "$GO_MOD" \
+    "$HOME/.cargo/registry/cache" "$HOME/.cargo/registry/src" "$CACHE_HOME/nix"
+}
+# Tools from a Nix dev shell are often not on PATH here. Their caches are plain
+# folders then, except for the pnpm store, which projects link into.
+run_caches() {
+  confirm "Clean package caches" safe || return
+  rm -f "$WORK/open"
+  # uv waits up to 5 minutes for other uv processes by default
+  if [ -d "$UV_DIR" ]; then if have uv; then UV_LOCK_TIMEOUT="${UV_LOCK_TIMEOUT:-60}" run_quiet uv cache clean; else rm_path "$UV_DIR"; fi; fi
+  if [ -d "$HOME/.npm/_cacache" ]; then if have npm; then run_quiet npm cache clean --force; else rm_path "$HOME/.npm/_cacache"; fi; fi
+  if [ -d "$HOME/.npm/_npx" ]; then rm_path "$HOME/.npm/_npx"; fi
+  if [ -d "$HOME/.bun/install/cache" ]; then rm_path "$HOME/.bun/install/cache"; fi
+  have pnpm && run_quiet pnpm store prune
+  if [ -d "$CACHE_HOME/pip" ]; then rm_path "$CACHE_HOME/pip"; fi
+  if have go; then run_quiet go clean -cache -modcache
+  else
+    [ -d "$GO_BUILD" ] && rm_path "$GO_BUILD"
+    # Go makes its module cache read-only
+    if [ -d "$GO_MOD" ]; then [ "$DRY_RUN" -eq 1 ] || chmod -R u+w "$GO_MOD"; rm_path "$GO_MOD"; fi
+  fi
+  if [ -d "$HOME/.cargo/registry/src" ]; then rm_path "$HOME/.cargo/registry/src"; fi
+  if [ -d "$HOME/.cargo/registry/cache" ]; then rm_path "$HOME/.cargo/registry/cache"; fi
+  if [ -d "$CACHE_HOME/nix" ]; then rm_path "$CACHE_HOME/nix"; fi
+}
+
+add_cat logs safe wsl "Editor server logs" "VS Code / Cursor remote logs older than 2 days"
+_old_logs() {
+  local b
+  for b in "$HOME/.vscode-server/data/logs" "$HOME/.cursor-server/data/logs"; do
+    [ -d "$b" ] && find "$b" -mindepth 1 -maxdepth 1 -type d -mtime +2 -print
+  done
+}
+scan_logs() { _old_logs | while IFS= read -r p; do printf '%s\t%s\t%s\n' "$(du_kb "$p")" "$p" "$p"; done > "$WORK/logs"; sum_kb < "$WORK/logs"; }
+run_logs() { confirm "Remove old editor server logs" safe && rm_list "$WORK/logs"; }
+
+add_cat dbuild safe docker "Docker build cache" "build cache and untagged images; containers and tagged images are not touched"
+docker_up() { have docker && docker info >/dev/null 2>&1; }
+# "12.3GB" (docker's SI units) on stdin, one per line -> KiB in total
+_si_kb() {
+  awk '{ v = $1 + 0
+         if ($1 ~ /TB/) v *= 1e12; else if ($1 ~ /GB/) v *= 1e9; else if ($1 ~ /MB/) v *= 1e6; else if ($1 ~ /kB/) v *= 1e3
+         s += v } END { printf "%d", s / 1024 }'
+}
+docker_used_kb() { docker system df --format '{{.Size}}' 2>/dev/null | _si_kb; }
+_docker_df() { docker system df --format $'{{.Type}}\t{{.Reclaimable}}' 2>/dev/null | awk -F'\t' -v t="$1" '$1 == t { print $2 }'; }
+scan_dbuild() { docker_up || { echo 0; return; }; _docker_df "Build Cache" | _si_kb; }
+run_dbuild() {
+  confirm "Clean the Docker build cache" safe || return
+  run_quiet docker buildx prune -af
+  run_quiet docker image prune -f      # untagged images only
+}
+
+# ---------------- ask ----------------
+add_cat ditems ask docker "Docker containers + images" \
+  "stopped containers, then images no container uses; you pick. Volumes are never removed"
+_stopped() {
+  docker ps -a --filter status=exited --filter status=created --filter status=dead \
+    --format $'{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Size}}' --size 2>/dev/null
+}
+_unused_images() {
+  docker ps -aq 2>/dev/null | xargs -r docker inspect --format '{{.Image}}' 2>/dev/null | sort -u > "$WORK/img.used"
+  docker image ls --no-trunc --format $'{{.ID}}\t{{.Repository}}:{{.Tag}}\t{{.Size}}\t{{.CreatedSince}}' 2>/dev/null \
+    | awk -F'\t' 'NR==FNR { u[$1] = 1; next } !($1 in u)' "$WORK/img.used" -
+}
+scan_ditems() {
+  docker_up || { echo 0; return; }
+  local id name img st sz
+  while IFS=$'\t' read -r id name img st sz; do
+    printf '%s\t%s\t%s\n' "$(printf '%s\n' "$sz" | _si_kb)" "$name  ($img, $st)" "$id"
+  done < <(_stopped) > "$WORK/containers"
+  _docker_df Images | _si_kb
+  _unused_images | grep -c . > "$WORK/images.n"
+}
+run_ditems() {
+  local id tag sz since vol
+  if [ -s "$WORK/containers" ]; then
+    para "Stopped containers. What they wrote outside a volume is lost with them:"
+    if pick "Remove which containers?" "$WORK/containers"; then
+      run_quiet docker rm "${PICKED[@]}"
+    fi
+  fi
+  # looked up now, because removing a container can leave its image unused
+  while IFS=$'\t' read -r id tag sz since; do
+    case "$tag" in *'<none>'*) tag=$id ;; esac
+    printf '%s\t%s\t%s\n' "$(printf '%s\n' "$sz" | _si_kb)" "$tag  ($since)" "$tag"
+  done < <(_unused_images) > "$WORK/images"
+  if [ -s "$WORK/images" ]; then
+    para "Images that no container uses, not even a stopped one (sizes include shared layers):"
+    pick "Remove which images?" "$WORK/images" && run_quiet docker image rm "${PICKED[@]}"
+  fi
+  vol=$(_docker_df "Local Volumes")
+  [ -n "$vol" ] && note "Unused volumes hold $vol. They are kept, because they may be databases."
+}
+
+add_cat recent ask wsl "Recent build output" \
+  "build folders and node_modules of projects in use in the last $STALE_DAYS days; removing one costs a full rebuild"
+scan_recent() { projects 'build|node' recent > "$WORK/recent"; sum_kb < "$WORK/recent"; }
+run_recent() { pick "Remove which?" "$WORK/recent" && rm_all "$PICKED_KB" "${PICKED[@]}"; }
+
+add_cat envs ask wsl "Project environments" \
+  "Python .venv, Lean .lake, Terraform providers; large downloads to restore"
+scan_envs() {
+  local kb label p
+  projects env '.*' | while IFS=$'\t' read -r kb label p; do
+    case "$p" in
+      */.lake|*/providers) ;;
+      *) local d=${p%/*}
+         [ -f "$d/uv.lock" ] || [ -f "$d/requirements.txt" ] || [ -f "$d/pyproject.toml" ] || [ -f "$d/Pipfile.lock" ] \
+           || label="$label  (no manifest: may not be restorable)" ;;
+    esac
+    printf '%s\t%s\t%s\n' "$kb" "$label" "$p"
+  done > "$WORK/envs"
+  sum_kb < "$WORK/envs"
+}
+run_envs() { pick "Remove which?" "$WORK/envs" && rm_all "$PICKED_KB" "${PICKED[@]}"; }
+
+add_cat bigcache ask wsl "Large folders in ~/.cache" \
+  "100 MiB and up, plus the Trash; models from Hugging Face are listed one by one"
+scan_bigcache() {
+  local d
+  {
+    for d in "$CACHE_HOME"/* "$CACHE_HOME"/huggingface/hub/models--* "$CACHE_HOME"/huggingface/hub/datasets--* \
+             "$HOME/.local/share/Trash"; do
+      [ -d "$d" ] && [ ! -L "$d" ] || continue
+      # these have a category of their own
+      case "$d" in "$UV_DIR"|"$GO_BUILD"|"$CACHE_HOME"/pip|"$CACHE_HOME"/nix|"$CACHE_HOME"/huggingface) continue ;; esac
+      grep -qs "$CARGO_TAG" "$d/CACHEDIR.TAG" && continue
+      printf '%s\0' "$d"
+    done
+  } | xargs -0 -r -P 4 -n 4 du -sk -- 2>/dev/null \
+    | awk -F'\t' -v OFS='\t' -v h="$HOME/" '$1 >= 102400 { l = $2; if (index(l, h) == 1) l = "~/" substr(l, length(h) + 1); print $1, l, $2 }' > "$WORK/bigcache"
+  sum_kb < "$WORK/bigcache"
+}
+run_bigcache() { pick "Remove which?" "$WORK/bigcache" && rm_all "$PICKED_KB" "${PICKED[@]}"; }
+
+add_cat oldver ask wsl "Old tool versions" \
+  "earlier versions of Claude Code, cursor-agent, the editor servers and Orca's server; the ones in use are not listed"
+scan_oldver() {
+  local base v links newest
+  links=$(find "$HOME/.local/bin" -maxdepth 1 -type l -printf '%l\n' 2>/dev/null)
+  for base in "$HOME/.local/share/claude/versions" "$HOME/.local/share/cursor-agent/versions" \
+              "$HOME/.cursor-server/data/User/globalStorage/anysphere.cursor-agent-worker/agent-cli/.local/share/cursor-agent/versions" \
+              "$HOME/.vscode-server/bin" "$HOME/.vscode-server/cli/servers" "$HOME/.cursor-server/bin"; do
+    [ -d "$base" ] || continue
+    newest=$(find "$base" -mindepth 1 -maxdepth 1 ! -name '*.json' -printf '%T@\t%f\n' | sort -rn | head -1 | cut -f2-)
+    for v in "$base"/*; do
+      [ -e "$v" ] && [ "${v##*/}" != "$newest" ] || continue
+      case "$v" in *.json) continue ;; esac
+      case "$links" in *"/${v##*/}"*) continue ;; esac
+      printf '%s\t%s\t%s\n' "$(du_kb "$v")" "$(tilde "$v")" "$v"
+    done
+  done > "$WORK/oldver"
+  _old_orcad >> "$WORK/oldver"
+  sum_kb < "$WORK/oldver"
+}
+# Server builds that Orca put into ~/.orca-remote. Orca pins the active and the
+# previous one in orcad-active.json and mentions others in the JSON files next to
+# it; without a readable record nothing is listed.
+_old_orcad() {
+  local r="$HOME/.orca-remote" d v
+  grep -qs '"active"[[:space:]]*:[[:space:]]*"' "$r/orcad-active.json" || return 0
+  for d in "$r"/orcad-[0-9]*; do
+    [ -d "$d" ] || continue
+    v=${d##*/orcad-}
+    [ -z "$(find "$r" -maxdepth 2 -name '*.json' -not -path "$r/orcad-[0-9]*" -exec grep -qsF -- "$v" {} \; -print -quit)" ] || continue
+    [ -n "$(find "$d" -maxdepth 0 -mtime +"$STALE_DAYS")" ] || continue
+    printf '%s\t%s\t%s\n' "$(du_kb "$d")" "$(tilde "$d")" "$d"
+  done
+}
+run_oldver() { pick "Remove which?" "$WORK/oldver" && rm_all "$PICKED_KB" "${PICKED[@]}"; }
+
+add_cat orca ask wsl "Orca workspaces" \
+  "Git worktrees Orca made for finished tasks; only clean ones can be picked, and their branches stay"
+ORCA_ROOT="${WSL_CLEANER_ORCA_ROOT:-$HOME/orca/workspaces}"
+# Worktrees with uncommitted files, or with commits that no branch holds, go to
+# orca.keep: they are shown but cannot be picked.
+scan_orca() {
+  local w g main b dirty ahead ign days why
+  local -x GIT_OPTIONAL_LOCKS=0     # 'git status' would refresh the index file otherwise
+  : > "$WORK/orca"; : > "$WORK/orca.keep"
+  for w in "$ORCA_ROOT"/*/*; do
+    [ -f "$w/.git" ] || continue      # a linked worktree has a .git file, not a folder
+    g=$(git -C "$w" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || continue
+    main=${g%/.git}
+    b=$(git -C "$w" symbolic-ref -q --short HEAD)
+    # not being able to tell counts as changed
+    dirty=$(git -C "$w" status --porcelain 2>/dev/null | grep -c .); git -C "$w" status --porcelain >/dev/null 2>&1 || dirty=1
+    ahead=$(git -C "$w" rev-list --count HEAD --not --remotes 2>/dev/null || echo 1)
+    ign=$(git -C "$w" status --porcelain --ignored 2>/dev/null | grep -c '^!!')
+    days=$(( ( $(date +%s) - $(git -C "$w" log -1 --format=%ct 2>/dev/null || echo 0) ) / 86400 ))
+    why=""
+    [ "$dirty" -gt 0 ] && why="$dirty uncommitted"
+    [ -z "$b" ] && [ "$ahead" -gt 0 ] && why="commits on no branch"
+    if [ -n "$why" ]; then printf '%s  (%s)\n' "$(tilde "$w")" "$why" >> "$WORK/orca.keep"; continue; fi
+    why="last commit $days days ago"
+    [ "$ahead" -gt 0 ] && why+=", $ahead unpushed commits stay on $b"
+    [ "$ign" -gt 0 ] && why+=", $ign ignored files or folders are lost"
+    printf '%s\t%s  (%s)\t%s\n' "$(du_kb "$w")" "${w#"$ORCA_ROOT"/}" "$why" "$main|$w" >> "$WORK/orca"
+  done
+  # what Orca renamed for deletion and then could not finish deleting
+  find "$ORCA_ROOT" -mindepth 1 -maxdepth 2 -type d -regextype posix-extended \
+    -regex '.*/\.orca-trash-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' -print 2>/dev/null | while IFS= read -r w; do
+    printf '%s\t%s  (left over from a worktree Orca removed)\t%s\n' "$(du_kb "$w")" "${w#"$ORCA_ROOT"/}" "$w" >> "$WORK/orca"
+  done
+  sum_kb < "$WORK/orca"
+}
+run_orca() {
+  local x w
+  if [ -s "$WORK/orca.keep" ]; then
+    say "  Kept, because work would be lost:"; sed 's/^/    /' "$WORK/orca.keep"
+  fi
+  pick "Remove which worktrees?" "$WORK/orca" || return
+  rm -f "$WORK/open"
+  for x in "${PICKED[@]}"; do
+    w=${x#*|}
+    if [ "$w" = "$x" ]; then rm_path "$x"; continue; fi
+    if in_use "$w"; then skip "in use, kept: $(tilde "$w")"; continue; fi
+    # without --force, so that git itself refuses if something changed since
+    run_quiet git -C "${x%%|*}" worktree remove -- "$w"
+  done
+}
+
+add_cat gitgc ask wsl "Large Git repositories" \
+  "'git gc' where .git is over 100 MiB. History is not rewritten; how much it frees is only known afterwards"
+scan_gitgc() { projects git - | awk -F'\t' -v OFS='\t' '$1 >= 102400 { sub(/\/\.git$/, "", $2); sub(/\/\.git$/, "", $3); print }' > "$WORK/gitgc"; echo 0; }
+# Plain gc: --aggressive rewrites every pack for little gain, and --prune=now can
+# damage a repository that another process is writing to.
+run_gitgc() {
+  local r
+  pick "Run 'git gc' in which?" "$WORK/gitgc" || return
+  for r in "${PICKED[@]}"; do run_quiet git -C "$r" gc; done
+}
+
+add_cat pkgs ask wsl "Distro package cache" "downloaded packages; the installed version of each stays"
+PACMAN_CACHE=/var/cache/pacman/pkg
+scan_pkgs() {
+  if have paccache; then
+    # "==> finished dry run: 12 candidates (disk space saved: 1.23 GiB)"
+    { paccache -dk1; paccache -duk0; } 2>/dev/null | sed -nE 's/.*disk space saved: ([0-9.]+) ([KMGT]i?B|B).*/\1 \2/p' \
+      | awk '{ v = $1; if ($2 ~ /^T/) v *= 1073741824; else if ($2 ~ /^G/) v *= 1048576; else if ($2 ~ /^M/) v *= 1024; else if ($2 == "B") v /= 1024; s += v } END { printf "%d", s }'
+  elif have pacman; then
+    # what 'pacman -Sc' drops: files whose version is not the installed one
+    pacman -Q 2>/dev/null | tr ' ' '-' > "$WORK/pacman.q"
+    find "$PACMAN_CACHE" -maxdepth 1 -type f -name '*.pkg.tar*' -printf '%k\t%f\n' 2>/dev/null \
+      | awk -F'\t' 'NR==FNR { q[$0] = 1; next } { n = $2; sub(/-[^-]+\.pkg\.tar.*$/, "", n); if (!(n in q)) s += $1 } END { printf "%d", s }' "$WORK/pacman.q" -
+  elif have apt-get; then du_kb /var/cache/apt/archives
+  else echo 0; fi
+}
+run_pkgs() {
+  local orphans
+  if have pacman; then
+    confirm "Clean the pacman cache" ask || return
+    need_sudo || return
+    if have paccache; then
+      run_quiet sudo paccache -rk1     # one version of each installed package
+      run_quiet sudo paccache -ruk0    # nothing of packages that are gone
+    else
+      note "install pacman-contrib to also drop older versions of installed packages"
+      run_quiet sudo pacman -Sc --noconfirm
+    fi
+    orphans=$(pacman -Qtdq 2>/dev/null || true)
+    if [ -n "$orphans" ]; then
+      say "  Packages that nothing depends on any more:"; printf '%s\n' "$orphans" | sed 's/^/    /'
+      # shellcheck disable=SC2086
+      confirm "Remove these orphans" ask && run_cmd sudo pacman -Rns --noconfirm $orphans
+    fi
+  else
+    confirm "Clean the apt cache and remove unneeded packages" ask && need_sudo || return
+    run_quiet sudo apt-get clean
+    run_quiet sudo apt-get autoremove -y
+  fi
+}
+
+add_cat syslogs ask wsl "System logs + crash dumps" "journal down to 200 MB; systemd core dumps"
+scan_syslogs() {
+  local j c
+  j=$(( $(du_kb /var/log/journal) - 204800 )); [ "$j" -gt 0 ] || j=0
+  c=$(du_kb /var/lib/systemd/coredump); [ "$c" -ge 1024 ] || c=0
+  echo "$j" > "$WORK/journal"; echo "$c" > "$WORK/dumps"
+  echo $(( j + c ))
+}
+run_syslogs() {
+  confirm "Shrink the journal and remove crash dumps" ask && need_sudo || return
+  [ "$(cat "$WORK/journal")" -gt 0 ] && run_quiet sudo journalctl --vacuum-size=200M
+  [ "$(cat "$WORK/dumps")" -gt 0 ] && run_quiet sudo find /var/lib/systemd/coredump -mindepth 1 -maxdepth 1 -type f -delete
+}
+
+add_cat locales ask wsl "Unused locales" "/usr/share/locale, keeping: ${KEEP_LOCALES[*]}"
+_locales() {
+  local k expr=()
+  for k in "${KEEP_LOCALES[@]}"; do expr+=( ! -name "$k" ! -name "${k}[_@.]*" ); done
+  find /usr/share/locale -mindepth 1 -maxdepth 1 -type d "${expr[@]}" "$@" 2>/dev/null
+}
+scan_locales() { _locales -print0 | xargs -0 -r du -skc -- 2>/dev/null | awk '$2 == "total" { s += $1 } END { printf "%d", s }'; }
+run_locales() {
+  confirm "Remove unused locales" ask && need_sudo || return
+  local list=(); mapfile -d '' -t list < <(_locales -print0)
+  [ "${#list[@]}" -gt 0 ] || return
+  if [ "$DRY_RUN" -eq 1 ]; then warn "[dry-run] would remove ${#list[@]} folders in /usr/share/locale"; return; fi
+  spin compacting "Removing" "/usr/share/locale" sudo rm -rf -- "${list[@]}" && ok "removed ${#list[@]} locales"
+}
+
+if [ "$INCLUDE_CUDA" -eq 1 ]; then
+  add_cat cuda ask wsl "System CUDA toolkit" "/opt/cuda or /usr/local/cuda; removing it loses nvcc and the like"
+  CUDA_DIR=$([ -d /opt/cuda ] && echo /opt/cuda || echo /usr/local/cuda)
+  scan_cuda() { du_kb "$CUDA_DIR"; }
+  run_cuda() {
+    confirm "Remove $CUDA_DIR" ask && need_sudo || return
+    if have pacman && pacman -Qo "$CUDA_DIR" >/dev/null 2>&1; then run_cmd sudo pacman -R cuda --noconfirm
+    else run_cmd sudo rm -rf "$CUDA_DIR"; fi
+  }
+fi
+
+# ---------------- last: what the steps above released ----------------
+add_cat nix safe wsl "Nix store" "garbage collection, then hard links for duplicates; old generations only if you say so"
+_nix_dead_kb() { nix-store --gc --print-dead 2>/dev/null | xargs -r nix-store -q --size 2>/dev/null | awk '{ s += $1 } END { printf "%d", s / 1024 }'; }
+# Generations of your own profiles older than NIX_KEEP_DAYS, without the current one
+_old_generations() {
+  local prof cur l
+  for prof in "$HOME"/.local/state/nix/profiles/* /nix/var/nix/profiles/per-user/"${USER:-$(id -un)}"/*; do
+    [ -L "$prof" ] || continue
+    cur=$(readlink "$prof"); cur=${cur##*/}
+    case "$cur" in "${prof##*/}"-[0-9]*-link) ;; *) continue ;; esac
+    for l in "$prof"-[0-9]*-link; do
+      [ "${l##*/}" != "$cur" ] && [ -n "$(find "$l" -maxdepth 0 -mtime +"$NIX_KEEP_DAYS" 2>/dev/null)" ] && printf '%s\n' "$l"
+    done
+  done
+}
+# direnv environments not used for STALE_DAYS. They keep their packages alive.
+_old_direnv() {
+  local l t
+  for l in /nix/var/nix/gcroots/auto/*; do
+    t=$(readlink "$l" 2>/dev/null) || continue
+    case "$t" in */.direnv/*) [ -L "$t" ] && [ -n "$(find "$t" -maxdepth 0 -mtime +"$STALE_DAYS" 2>/dev/null)" ] && printf '%s\n' "$t" ;; esac
+  done
+}
+scan_nix() {
+  have nix-store || { echo 0; return; }
+  _old_generations > "$WORK/nixgen"; _old_direnv > "$WORK/direnv"
+  local kb; kb=$(_nix_dead_kb)
+  # at least 1, so that the category is offered when only old roots are left
+  if [ "${kb:-0}" -eq 0 ] && { [ -s "$WORK/nixgen" ] || [ -s "$WORK/direnv" ]; }; then kb=1; fi
+  echo "${kb:-0}"
+}
+run_nix() {
+  local n l gc=(nix-collect-garbage)
+  n=$(grep -c . "$WORK/nixgen")
+  if [ "$n" -gt 0 ]; then
+    sed 's/^/    /' "$WORK/nixgen" | head -n 10
+    confirm "Also delete $n generations older than $NIX_KEEP_DAYS days (no rollback to them)" ask && gc+=(--delete-older-than "${NIX_KEEP_DAYS}d")
+  fi
+  n=$(grep -c . "$WORK/direnv")
+  if [ "$n" -gt 0 ]; then
+    sed 's/^/    /' "$WORK/direnv" | head -n 10
+    if confirm "Also release $n direnv environments unused for $STALE_DAYS+ days (rebuilt when you enter them)" ask && [ "$DRY_RUN" -eq 0 ]; then
+      while IFS= read -r l; do [ -L "$l" ] && rm -f -- "$l"; done < "$WORK/direnv"
+    fi
+  fi
+  confirm "Collect garbage in the Nix store" safe || return
+  run_quiet "${gc[@]}"
+  # after the collection: linking what is about to be deleted would be wasted writes
+  run_quiet nix-store --optimise
+}
+
+add_cat trim ask - "Return free blocks" "fstrim, so that compacting the .vhdx on Windows gives the space back"
+scan_trim() { if have fstrim; then echo 1; else echo 0; fi; }
+run_trim() {
+  confirm "Run fstrim here" ask || return
+  need_sudo && run_quiet sudo fstrim -av
+}
+
+# ================================================================
+# Windows side: how large the .vhdx files are. Read-only.
+# ================================================================
+wait_host() { local i=0; while kill -0 "$1" 2>/dev/null && [ "$i" -lt 200 ]; do sleep 0.1; i=$(( i + 1 )); done; }
+host_info() { # prints: <name>\t<bytes>\t<path>
+  have powershell.exe || return 0
+  # shellcheck disable=SC2016  # PowerShell variables
+  timeout 20 powershell.exe -NoProfile -NonInteractive -Command '
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss | ForEach-Object {
+      $base = ([string]$_.GetValue("BasePath")).Replace("\\?\", "")
+      $file = [string]$_.GetValue("VhdFileName"); if (-not $file) { $file = "ext4.vhdx" }
+      $name = [string]$_.GetValue("DistributionName"); $vhd = Join-Path $base $file
+      if ($name -eq "docker-desktop") { $name = "docker"; $vhd = Join-Path (Split-Path $base) "disk\docker_data.vhdx" }
+      if (Test-Path -LiteralPath $vhd) { "$name`t$((Get-Item -LiteralPath $vhd).Length)`t$vhd" }
+    }' 2>/dev/null </dev/null | tr -d '\r'
+}
+# wsl.exe has "--manage <distro> --compact" since WSL 2.9.8. It trims by itself.
+has_compact() {
+  local h
+  have wsl.exe || return 1
+  h=$(timeout 10 wsl.exe --help 2>/dev/null </dev/null | tr -d '\0')
+  [[ "$h" == *--compact* ]]
+}
+
+# ================================================================
+# Measure everything at once
+# ================================================================
+NAMEW=0; for k in "${KEYS[@]}"; do [ "${#NAME[$k]}" -gt "$NAMEW" ] && NAMEW=${#NAME[$k]}; done
+T0=$SECONDS
+
+_scan_one() {
+  local kb
+  kb=$("scan_$1" 2>/dev/null)
+  case "$kb" in ''|*[!0-9]*) kb=0 ;; esac
+  echo "$kb" > "$WORK/size.$1.tmp"; mv "$WORK/size.$1.tmp" "$WORK/size.$1"
+}
+
+# One row per category while it is measured. A block slides in the ones that are
+# busy; on a small terminal it is a single line instead.
+measure() {
+  local n=${#KEYS[@]} k i done_n kb tick=0 cols table=0 w=16 pos cells pid
+  LIVE_WAS=$LIVE
+  LIVE=0; host_info > "$WORK/host" & HOST_PID=$!
+  scan_projects & pid=$!
+  for k in "${KEYS[@]}"; do _scan_one "$k" & done
+  LIVE=$LIVE_WAS
+  if [ "$LIVE" -eq 1 ]; then
+    cols=$(term_cols)
+    [ "$cols" -ge $(( NAMEW + w + 18 )) ] && [ "$(term_rows)" -gt $(( n + 2 )) ] && table=1
+    printf '\e[?25l' >&3
+  fi
+  while :; do
+    done_n=0; for k in "${KEYS[@]}"; do [ -f "$WORK/size.$k" ] && done_n=$(( done_n + 1 )); done
+    if [ "$LIVE" -eq 1 ]; then
+      taskbar $(( done_n * 100 / n ))
+      if [ "$table" -eq 1 ]; then
+        [ "$tick" -gt 0 ] && printf '\e[%dA' "$n" >&3
+        for k in "${KEYS[@]}"; do
+          if [ -f "$WORK/size.$k" ]; then
+            read -r kb < "$WORK/size.$k"
+            printf '\r\e[2K  %s✔%s %-*s  %s%s%s %9s\n' "$c_grn" "$c_reset" "$NAMEW" "${NAME[$k]}" "$c_grn" "████████████████" "$c_reset" \
+              "$( [ "$kb" -gt 1 ] && hkb "$kb" || echo - )" >&3
+          else
+            pos=$(( tick % ((w - 4) * 2) )); [ "$pos" -gt $(( w - 4 )) ] && pos=$(( (w - 4) * 2 - pos ))
+            cells=""; for (( i = 0; i < w; i++ )); do if [ "$i" -ge "$pos" ] && [ "$i" -lt $(( pos + 4 )) ]; then cells+="█"; else cells+=" "; fi; done
+            printf '\r\e[2K  %s%s%s %-*s  %s%s%s %8ss\n' "$c_cyn" "${ROW_SPIN[$(( tick % 8 ))]}" "$c_reset" "$NAMEW" "${NAME[$k]}" \
+              "$c_cyn" "$cells" "$c_reset" $(( SECONDS - T0 )) >&3
+          fi
+        done
+      else
+        printf '\r\e[2K%s%s%s  Measuring  %s  %d/%d' "$c_cyn" "${SPIN_searching[$(( tick % 8 ))]}" "$c_reset" "$(bar "$done_n" "$n" 12)" "$done_n" "$n" >&3
+      fi
+    fi
+    [ "$done_n" -eq "$n" ] && break
+    tick=$(( tick + 1 )); sleep 0.1
+  done
+  wait "$pid"
+  if [ "$LIVE" -eq 1 ]; then
+    # the chart below takes the place of the table
+    [ "$table" -eq 1 ] && printf '\e[%dA' "$n" >&3
+    printf '\r\e[J\e[?25h' >&3
+  fi
+  for k in "${KEYS[@]}"; do read -r kb < "$WORK/size.$k"; SIZE[$k]=$kb; done
+}
+
+# True if there is something to do in category <key>. Under 1 MiB is not worth a
+# question, except for 1 (a scan's way to say "offer it, the size is unknown").
+worth() {
+  [ "${SIZE[$1]}" -ge 1024 ] || [ "${SIZE[$1]}" -eq 1 ] && return 0
+  case "$1" in
+    gitgc) [ -s "$WORK/gitgc" ] ;;
+    ditems) [ -s "$WORK/containers" ] ;;
+    orca) [ -s "$WORK/orca" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+# The chart: what can be freed, by category.
+overview() {
+  local k max=1 safe=0 ask=0 tag none=() w=24 cols
+  cols=$( [ "$LIVE" -eq 1 ] && term_cols || echo 100 )
+  w=$(( cols - NAMEW - 24 )); [ "$w" -gt 28 ] && w=28; [ "$w" -lt 6 ] && w=0
+  for k in "${KEYS[@]}"; do [ "${SIZE[$k]}" -gt "$max" ] && max=${SIZE[$k]}; done
+  hdr "What can be freed"
+  for k in "${KEYS[@]}"; do
+    [ "$k" = trim ] && continue
+    worth "$k" || { none+=("${NAME[$k]}"); continue; }
+    if [ "${TIER[$k]}" = safe ]; then tag="${c_grn}safe${c_reset}"; safe=$(( safe + SIZE[$k] ))
+    else tag="${c_ylw}ask ${c_reset}"; ask=$(( ask + SIZE[$k] )); fi
+    printf '  %s  %-*s  %s%s%s %9s\n' "$tag" "$NAMEW" "${NAME[$k]}" "$c_cyn" "$(bar "${SIZE[$k]}" "$max" "$w")" "$c_reset" \
+      "$( [ "${SIZE[$k]}" -gt 1 ] && hkb "${SIZE[$k]}" || echo '?' )"
+  done
+  say ""
+  say "  ${c_grn}safe${c_reset}  $(hkb "$safe"), regenerable, runs by itself with --yes"
+  say "  ${c_ylw}ask ${c_reset}  up to $(hkb "$ask"), always your choice, item by item where that helps"
+  [ "${#none[@]}" -gt 0 ] && note "nothing to free: $(printf '%s, ' "${none[@]}" | sed 's/, $//')"
+  note "measured in $(clock $(( SECONDS - T0 )))"
+}
 
 # ================================================================
 say "${c_bold}wsl-cleaner${c_reset} — WSL2 disk reclaimer"
@@ -263,342 +1061,95 @@ say "${c_bold}wsl-cleaner${c_reset} — WSL2 disk reclaimer"
 say "Scan roots: ${SCAN_ROOTS[*]}"
 START_USED_KB=$(disk_used_kb)
 say "Start: $(disk_line)"
+say ""
+LIVE_WAS=$LIVE; HOST_PID=
+measure
+overview
 
 # ================================================================
-# 1. Build artifacts (Rust target/, JS build output) — usually the biggest win
+# Clean, category by category
 # ================================================================
-hdr "1. Build artifacts (Rust target/, JS build output)"
-say "  ${c_dim}Regenerable via 'cargo build' / your JS build. Often the largest reclaim.${c_reset}"
-if confirm_category "Remove build artifacts" safe; then
-  # Rust: cargo clean where a sibling Cargo.toml exists (skips vendored copies under node_modules)
-  mapfile -t FOUND < <(spin searching "Looking for" "Rust target/" find_roots -type d -name target -prune | grep -v node_modules)
-  STEP=0; STEPS=${#FOUND[@]}
-  for target_dir in ${FOUND[@]+"${FOUND[@]}"}; do
-    STEP=$(( STEP + 1 ))
-    proj="$(dirname "$target_dir")"
-    [ -f "$proj/Cargo.toml" ] || continue
-    sz=$(size_of "$target_dir")
-    if [ "$DRY_RUN" -eq 1 ]; then
-      warn "[dry-run] cargo clean ($sz): $proj"
-    elif have cargo; then
-      say "  ${c_dim}\$ cargo clean @ $proj ($sz)${c_reset}"
-      spin compacting "Cleaning" "$proj" cargo_clean "$proj" && ok "clean: $proj ($sz)"
-    else
-      rm_path "$target_dir"   # no cargo -> just remove the dir
-    fi
-  done
-  STEPS=0
+WIDE=1; [ "$LIVE" -eq 1 ] && [ "$(term_cols)" -lt $(( NAMEW + 40 )) ] && WIDE=0   # room for the bars?
+TODO=()
+for k in "${KEYS[@]}"; do worth "$k" && TODO+=("$k"); done
 
-  # JS framework build/cache output dirs (all regenerable by a rebuild)
-  mapfile -t FOUND < <(
-    spin searching "Looking for" "JS build output" find_roots -type d \( -name .next -o -name .nuxt -o -name .turbo \
-      -o -name .parcel-cache -o -name .svelte-kit \) -prune
-  )
-  rm_found
-else
-  skip "skipped"
-fi
-
-# ================================================================
-# 2. node_modules with a lockfile (reproducible via install)
-# ================================================================
-hdr "2. node_modules (lockfile present = reproducible)"
-say "  ${c_dim}Only dirs whose project has a lockfile; restore with npm ci / pnpm i / bun i.${c_reset}"
-if confirm_category "Remove reproducible node_modules" safe; then
-  mapfile -t FOUND < <(spin searching "Looking for" "node_modules" find_roots -type d -name node_modules -prune)
-  STEP=0; STEPS=${#FOUND[@]}
-  for nm in ${FOUND[@]+"${FOUND[@]}"}; do
-    STEP=$(( STEP + 1 ))
-    proj="$(dirname "$nm")"
-    if [ -f "$proj/package.json" ] && \
-       { [ -f "$proj/package-lock.json" ] || [ -f "$proj/pnpm-lock.yaml" ] || \
-         [ -f "$proj/bun.lockb" ] || [ -f "$proj/bun.lock" ] || [ -f "$proj/yarn.lock" ]; }; then
-      rm_path "$nm"
-    else
-      skip "no lockfile, keeping: $nm"
-    fi
-  done
-  STEPS=0
-else
-  skip "skipped"
-fi
-
-# ================================================================
-# 3. Language / package-manager caches (all re-downloadable)
-# ================================================================
-hdr "3. Package-manager & toolchain caches"
-say "  ${c_dim}Global download caches; pruned safely and re-fetched on next use.${c_reset}"
-if confirm_category "Prune caches" safe; then
-  have cargo && run_quiet cargo cache -a 2>/dev/null || {
-    rm_path "$HOME/.cargo/registry/src"
-    rm_path "$HOME/.cargo/registry/cache"
-  }
-  have uv    && run_quiet uv cache prune
-  have bun   && run_quiet bun pm cache rm
-  have pnpm  && run_quiet pnpm store prune
-  have npm   && run_quiet npm cache clean --force
-  have go    && run_quiet go clean -cache -modcache
-  have pip   && run_quiet pip cache purge
-  # Terraform provider caches (terraform init restores them)
-  mapfile -t FOUND < <(spin searching "Looking for" ".terraform" find_roots -type d -name .terraform -prune)
-  rm_found
-else
-  skip "skipped"
-fi
-
-# ================================================================
-# 4. IDE / editor server logs (VS Code / Cursor remote servers)
-# ================================================================
-hdr "4. IDE remote-server logs"
-if confirm_category "Trim old IDE server logs (>2 days)" safe; then
-  for base in "$HOME"/.vscode-server/data/logs "$HOME"/.cursor-server/data/logs; do
-    if [ -d "$base" ]; then
-      if [ "$DRY_RUN" -eq 1 ]; then warn "[dry-run] remove log dirs >2d under: $base"
-      else find "$base" -mindepth 1 -maxdepth 1 -type d -mtime +2 -exec rm -rf {} + 2>/dev/null \
-             && ok "trimmed: $base"; fi
-    else skip "not present: $base"; fi
-  done
-else
-  skip "skipped"
-fi
-
-# ================================================================
-# 5. Docker (unused images / build cache) — prunes the Docker VHDX
-# ================================================================
-hdr "5. Docker (unused images / build cache)"
-if have docker && docker info >/dev/null 2>&1; then
-  docker system df 2>/dev/null | sed 's/^/  /'
-  if confirm_category "docker prune (buildx + system, keeps named volumes)" safe; then
-    run_quiet docker buildx prune -af
-    run_quiet docker system prune -af   # note: no --volumes, so named data volumes survive
-  else skip "skipped"; fi
-else
-  skip "docker not available"
-fi
-
-# ================================================================
-# 6. Nix store (optimise + GC), if Nix is installed
-# ================================================================
-hdr "6. Nix store optimise + GC"
-if have nix || have nix-collect-garbage; then
-  if confirm_category "nix store optimise + collect-garbage" safe; then
-    have nix && run_cmd nix store optimise
-    have nix-collect-garbage && run_cmd nix-collect-garbage   # add -d yourself to drop old generations
-    rm_path "$HOME/.cache/nix"
-  else skip "skipped"; fi
-else
-  skip "nix not installed"
-fi
-
-# ================================================================
-# 7. Python virtualenvs (needs confirmation: may be active)
-# ================================================================
-hdr "7. Python virtualenvs (.venv / venv)"
-mapfile -t VENVS < <(spin searching "Looking for" "virtualenvs" find_roots -type d \( -name .venv -o -name venv \) -prune)
-if [ "${#VENVS[@]}" -eq 0 ]; then
-  skip "none found"
-else
-  say "  ${c_dim}Restore with: uv sync / pip install -r requirements.txt / poetry install${c_reset}"
-  STEP=0; STEPS=${#VENVS[@]}
-  for v in "${VENVS[@]}"; do
-    STEP=$(( STEP + 1 ))
-    proj="$(dirname "$v")"
-    lock="no-manifest(regeneration NOT guaranteed)"
-    { [ -f "$proj/uv.lock" ] || [ -f "$proj/requirements.txt" ] || \
-      [ -f "$proj/pyproject.toml" ] || [ -f "$proj/Pipfile.lock" ]; } && lock="manifest present"
-    say "  - $(size_of "$v")  $lock  $v"
-  done
-  STEPS=0
-  if confirm_category "Remove ALL listed virtualenvs" ask; then
-    FOUND=("${VENVS[@]}"); rm_found
+i=0
+for k in "${TODO[@]}"; do
+  size=""; [ "${SIZE[$k]}" -gt 1 ] && size=" · $(hkb "${SIZE[$k]}")"
+  printf '\n%s== [%d/%d] %s%s ==%s  %s%s%s\n' "$c_bold$c_cyn" $(( i + 1 )) "${#TODO[@]}" "${NAME[$k]}" "$size" "$c_reset" \
+    "$c_cyn" "$( [ "$WIDE" -eq 1 ] && bar "$i" "${#TODO[@]}" 12 )" "$c_reset"
+  note "${DESC[$k]}"
+  taskbar $(( i * 100 / ${#TODO[@]} ))
+  i=$(( i + 1 )); RAN=0; t=$SECONDS
+  if [ "${WHERE[$k]}" = docker ]; then before=$(docker_used_kb); else before=$(disk_used_kb); fi
+  "run_$k"
+  GOAL_KB=0; STEPS=0
+  TOOK[$k]=$(( SECONDS - t ))
+  if [ "$DRY_RUN" -eq 1 ]; then RESULT[$k]=preview
+  elif [ "$RAN" -eq 0 ]; then RESULT[$k]=skipped
   else
-    skip "skipped (remove individually if you prefer)"
+    RESULT[$k]=ran
+    if [ "${WHERE[$k]}" = docker ]; then FREED[$k]=$(( before - $(docker_used_kb) )); else FREED[$k]=$(( before - $(disk_used_kb) )); fi
+    # usage can rise if something was built meanwhile
+    [ "${FREED[$k]}" -gt 0 ] || FREED[$k]=0
+  fi
+done
+taskbar
+
+# ================================================================
+# One-time settings
+# ================================================================
+# ext4 keeps 5% for root by default, which is tens of GiB on a large disk.
+if [ "$DRY_RUN" -eq 0 ] && has_tty && [ "$(findmnt -n -o FSTYPE / 2>/dev/null)" = ext4 ] && have tune2fs && sudo -n true 2>/dev/null; then
+  ROOT_DEV=$(findmnt -n -o SOURCE /)
+  read -r RESV BLOCKS < <(sudo tune2fs -l "$ROOT_DEV" 2>/dev/null | awk -F: '
+    /^Reserved block count/ { r = $2 + 0 } /^Block count/ { b = $2 + 0 } END { print r + 0, b + 0 }')
+  if [ "${BLOCKS:-0}" -gt 0 ] && [ $(( RESV * 100 / BLOCKS )) -ge 2 ]; then
+    hdr "Setting: ext4 reserved blocks"
+    note "$ROOT_DEV keeps $(( RESV * 100 / BLOCKS ))% for root. Lowering it raises the free space inside WSL, not on Windows."
+    confirm "Lower it to 1% (tune2fs -m 1)" ask && run_cmd sudo tune2fs -m 1 "$ROOT_DEV"
   fi
 fi
 
-# ================================================================
-# 8. Git maintenance (repack big repos)
-# ================================================================
-hdr "8. Git repack for large repos"
-if have git; then
-  # find .git dirs and size their packfiles; offer gc on the largest
-  mapfile -t FOUND < <(spin searching "Looking for" "Git repositories" find_roots -type d -name .git -prune)
-  mapfile -t BIGREPOS < <(
-    STEP=0; STEPS=${#FOUND[@]}
-    for g in ${FOUND[@]+"${FOUND[@]}"}; do
-      STEP=$(( STEP + 1 ))
-      sz=$(spin searching "Measuring" "$g" du -sm "$g" 2>/dev/null | cut -f1)
-      [ "${sz:-0}" -ge 100 ] && printf '%s\t%s\n' "$sz" "$(dirname "$g")"
-    done | sort -rn | head -10 | cut -f2-
-  )
-  if [ "${#BIGREPOS[@]}" -eq 0 ]; then
-    skip "no repo .git >100MB"
-  else
-    say "  ${c_dim}Repos with .git >100MB (safe 'git gc'; history is NOT rewritten):${c_reset}"
-    for r in "${BIGREPOS[@]}"; do say "  - $(size_of "$r/.git")  $r"; done
-    warn "Deep history bloat (large blobs committed then deleted) needs a re-clone"
-    warn "or 'git filter-repo' — NOT done here (would rewrite shared history)."
-    if confirm_category "git gc --aggressive on the repos above" ask; then
-      for r in "${BIGREPOS[@]}"; do run_cmd git -C "$r" gc --aggressive --prune=now; done
-    else skip "skipped"; fi
-  fi
-else
-  skip "git not installed"
-fi
-
-# ================================================================
-# 9. System areas (sudo required)
-# ================================================================
-hdr "9. System areas (sudo)"
-if have sudo; then
-  # Prime sudo once so the password is entered a single time, from the terminal.
-  # (Reading via </dev/tty avoids the "password typed but sudo failed" problem
-  #  when the script's stdin is a pipe or process substitution.)
-  if [ "$DRY_RUN" -eq 0 ]; then
-    say "  ${c_dim}Authenticating sudo (enter your password once)...${c_reset}"
-    if sudo -v </dev/tty; then SUDO_OK=1; else warn "sudo auth failed; skipping system areas."; SUDO_OK=0; fi
-  else SUDO_OK=1; fi
-else
-  SUDO_OK=0
-fi
-
-if [ "$SUDO_OK" -eq 1 ]; then
-  # systemd journal
-  if [ -d /var/log/journal ]; then
-    say "  journal: $(sudo journalctl --disk-usage 2>/dev/null || echo '?')"
-    if confirm_category "Vacuum journal to 200M" ask; then
-      run_cmd sudo journalctl --vacuum-size=200M
-    else skip "skipped"; fi
-  fi
-
-  # distro package cache (Arch pacman / Debian apt)
-  if have pacman; then
-    if confirm_category "Clean pacman cache (keep 1 version each)" ask; then
-      if have paccache; then run_cmd sudo paccache -rk1
-      else warn "paccache missing (install pacman-contrib); using 'pacman -Sc'"
-           run_cmd sudo pacman -Sc --noconfirm; fi
-      orphans=$(pacman -Qtdq 2>/dev/null || true)
-      if [ -n "$orphans" ]; then
-        say "  orphans:"; echo "$orphans" | sed 's/^/    /'
-        if confirm_category "Remove orphan packages" ask; then
-          if [ "$DRY_RUN" -eq 1 ]; then warn "[dry-run] sudo pacman -Rns \$(pacman -Qtdq)"
-          else
-            # Pass names as args (do NOT pipe stdin, so sudo keeps the terminal).
-            # shellcheck disable=SC2086
-            run_cmd sudo pacman -Rns --noconfirm $orphans
-          fi
-        fi
-      fi
-    else skip "skipped"; fi
-  elif have apt-get; then
-    if confirm_category "apt-get clean + autoremove" ask; then
-      run_cmd sudo apt-get clean
-      run_cmd sudo apt-get autoremove -y
-    else skip "skipped"; fi
-  fi
-
-  # unused locale catalogs
-  if [ -d /usr/share/locale ]; then
-    say "  /usr/share/locale: $(sudo du -sh /usr/share/locale 2>/dev/null | cut -f1) (keeping: ${KEEP_LOCALES[*]})"
-    if confirm_category "Prune unused locales (keep ${KEEP_LOCALES[*]})" ask; then
-      keep_expr=()
-      for k in "${KEEP_LOCALES[@]}"; do keep_expr+=( ! -name "${k}*" ); done
-      if [ "$DRY_RUN" -eq 1 ]; then
-        warn "[dry-run] sudo find /usr/share/locale -mindepth 1 -maxdepth 1 -type d ${keep_expr[*]} -exec rm -rf {} +"
-      else
-        run_quiet sudo find /usr/share/locale -mindepth 1 -maxdepth 1 -type d "${keep_expr[@]}" -exec rm -rf {} +
-      fi
-    else skip "skipped"; fi
-  fi
-
-  # ext4 root reserved blocks 5% -> 1% (one-time; increases usable free space)
-  ROOT_DEV=$(findmnt -n -o SOURCE / 2>/dev/null)
-  if [ -n "$ROOT_DEV" ] && [ "$(findmnt -n -o FSTYPE / 2>/dev/null)" = ext4 ]; then
-    resv=$(sudo tune2fs -l "$ROOT_DEV" 2>/dev/null | awk -F: '/Reserved block count/{gsub(/ /,"",$2);print $2}')
-    say "  root $ROOT_DEV reserved blocks: ${resv:-?} (ext4 default 5% is wasteful on a large WSL disk)"
-    warn "One-time change; increases FREE space (does NOT shrink the vhdx by itself). Avoid -m 0."
-    if confirm_category "Lower ext4 reserved blocks to 1% (tune2fs -m 1)" ask; then
-      run_cmd sudo tune2fs -m 1 "$ROOT_DEV"
-    else skip "skipped"; fi
-  fi
-
-  # optional: system CUDA toolkit (off unless --include-cuda)
-  if [ -d /opt/cuda ] || [ -d /usr/local/cuda ]; then
-    CUDA_DIR=$([ -d /opt/cuda ] && echo /opt/cuda || echo /usr/local/cuda)
-    if [ "$INCLUDE_CUDA" -eq 1 ]; then
-      warn "$CUDA_DIR ($(sudo du -sh "$CUDA_DIR" 2>/dev/null | cut -f1)) — removing loses nvcc etc."
-      if confirm_category "Remove system CUDA toolkit ($CUDA_DIR)" ask; then
-        if have pacman && pacman -Qo "$CUDA_DIR" >/dev/null 2>&1; then run_cmd sudo pacman -R cuda --noconfirm
-        else run_cmd sudo rm -rf "$CUDA_DIR"; fi
-      else skip "skipped"; fi
-    else
-      skip "$CUDA_DIR excluded by default (enable with --include-cuda)"
-    fi
-  fi
-else
-  warn "sudo unavailable or auth failed; skipping. Run these yourself if needed:"
-  say  "    sudo journalctl --vacuum-size=200M"
-  say  "    sudo tune2fs -m 1 \$(findmnt -n -o SOURCE /)"
-fi
-
-# ================================================================
-# 10. Trim freed blocks (prerequisite for host-side vhdx compaction)
-# ================================================================
-hdr "10. fstrim (return freed blocks to the host)"
-say "Now: $(disk_line)"
-if have sudo && have fstrim; then
-  if confirm_category "Run fstrim -av" ask; then
-    run_quiet sudo fstrim -av
-  else skip "skipped (run before compacting the vhdx)"; fi
-else
-  warn "run manually: sudo fstrim -av"
-fi
-
-# ================================================================
-# 11. Prevention (optional): shared Cargo target dir
-# ================================================================
-hdr "11. Prevention: shared Cargo target dir"
 CARGO_CFG="$HOME/.cargo/config.toml"
 SHARED_TARGET="$HOME/.cache/cargo-target"
-if grep -q 'target-dir' "$CARGO_CFG" 2>/dev/null; then
-  skip "target-dir already set in $CARGO_CFG"
-elif confirm_category "Point all Rust builds at a shared target dir ($SHARED_TARGET)" ask; then
-  if [ "$DRY_RUN" -eq 1 ]; then
-    warn "[dry-run] append [build] target-dir to $CARGO_CFG"
-  else
-    mkdir -p "$SHARED_TARGET" "$(dirname "$CARGO_CFG")"
-    printf '\n[build]\ntarget-dir = "%s"\n' "$SHARED_TARGET" >> "$CARGO_CFG"
-    ok "configured $CARGO_CFG (target-dir=$SHARED_TARGET)"
+if [ -d "$HOME/.cargo" ] && ! grep -qs 'target-dir' "$CARGO_CFG" && [ -z "${CARGO_TARGET_DIR:-}" ]; then
+  hdr "Setting: one shared Cargo target dir"
+  note "Projects then share compiled dependencies. This script cleans that folder like any other target/."
+  if confirm "Point all Rust builds at $SHARED_TARGET" ask; then
+    if [ "$DRY_RUN" -eq 1 ]; then warn "[dry-run] append [build] target-dir to $CARGO_CFG"
+    else
+      mkdir -p "$SHARED_TARGET"
+      printf '\n[build]\ntarget-dir = "%s"\n' "$SHARED_TARGET" >> "$CARGO_CFG"
+      ok "configured $CARGO_CFG (target-dir=$SHARED_TARGET)"
+    fi
   fi
-else
-  skip "skipped"
 fi
 
 # ================================================================
-# Done + host-side steps
+# Summary
 # ================================================================
 hdr "Done"
-END_USED_KB=$(disk_used_kb)
-say "Final: $(disk_line)"
+wsl_kb=0; docker_kb=0; max=1; ran=0
+for k in "${TODO[@]}"; do
+  [ "${FREED[$k]}" -gt "$max" ] && max=${FREED[$k]}
+  if [ "${WHERE[$k]}" = docker ]; then docker_kb=$(( docker_kb + FREED[$k] )); else wsl_kb=$(( wsl_kb + FREED[$k] )); fi
+  [ "${RESULT[$k]}" = ran ] && ran=$(( ran + 1 ))
+done
+for k in "${TODO[@]}"; do
+  case "${RESULT[$k]}" in
+    ran) size=$(hkb "${FREED[$k]}"); [ "${WHERE[$k]}" = - ] && size=ok
+         printf '  %s✔%s %-*s  %s%s%s %9s  %s%s%s\n' "$c_grn" "$c_reset" "$NAMEW" "${NAME[$k]}" "$c_grn" "$( [ "$WIDE" -eq 1 ] && bar "${FREED[$k]}" "$max" 16 )" "$c_reset" \
+           "$size" "$c_dim" "$(clock "${TOOK[$k]}")" "$c_reset" ;;
+    *)   printf '  %s· %-*s  %s%s\n' "$c_dim" "$NAMEW" "${NAME[$k]}" "${RESULT[$k]}" "$c_reset" ;;
+  esac
+done
+note "$ran of ${#TODO[@]} done in $(clock $(( SECONDS - T0 )))"
 
-# --- Reclaim summary + progress bar (bar hits 100% at GOAL_GB freed) ---
-reclaimed_kb=$(( START_USED_KB - END_USED_KB ))
-[ "$reclaimed_kb" -lt 0 ] && reclaimed_kb=0     # guard: usage can rise if you built during the run
-goal_kb=$(( GOAL_GB * 1024 * 1024 ))
-# percent toward goal, integer, capped 0..100 in draw_bar
-pct=$(( goal_kb > 0 ? reclaimed_kb * 100 / goal_kb : 0 ))
-# human-readable reclaimed amount
-reclaimed_h=$(awk -v k="$reclaimed_kb" 'BEGIN{
-  if (k>=1048576) printf "%.1f GiB", k/1048576;
-  else if (k>=1024) printf "%.0f MiB", k/1024;
-  else printf "%d KiB", k;
-}')
-start_h=$(awk -v k="$START_USED_KB" 'BEGIN{printf "%.1f GiB", k/1048576}')
-end_h=$(awk   -v k="$END_USED_KB"   'BEGIN{printf "%.1f GiB", k/1048576}')
-
+total_kb=$(( wsl_kb + docker_kb )); goal_kb=$(( GOAL_GB * 1024 * 1024 ))
+pct=$(( goal_kb > 0 ? total_kb * 100 / goal_kb : 0 ))
 say ""
-say "  ${c_bold}Reclaimed this run${c_reset}"
-say "  used: ${start_h}  ->  ${end_h}   (freed ${c_grn}${reclaimed_h}${c_reset}, goal ${GOAL_GB} GiB)"
+say "  used: $(hkb "$START_USED_KB")  ->  $(hkb "$(disk_used_kb)")   (freed ${c_grn}$(hkb "$wsl_kb")${c_reset} here, ${c_grn}$(hkb "$docker_kb")${c_reset} in Docker's disk)"
 if [ "$DRY_RUN" -eq 1 ]; then
   draw_bar 0 "(dry-run: nothing was deleted)"
 else
@@ -606,33 +1157,36 @@ else
   [ "$pct" -ge 100 ] && say "  ${c_grn}Goal reached — nice cleanup!${c_reset}"
 fi
 
-cat <<'EOF'
-
--- Host-side steps (actually shrink the Windows .vhdx) --
-Freeing space inside the guest only lowers guest "df used". To return space to
-Windows, after the fstrim above, run from Windows (Admin PowerShell):
-
-  wsl --shutdown
-
-  # Preferred (modern WSL): mark the disk sparse so it self-compacts on shutdown
-  wsl --manage <DistroName> --set-sparse true
-  #   find <DistroName> with:  wsl -l -v
-
-  # Or compact directly (Hyper-V available):
-  #   Optimize-VHD -Path "C:\path\to\ext4.vhdx" -Mode Full
-
-  # Or, if Optimize-VHD is unavailable (Home edition): diskpart
-  #   diskpart -> select vdisk file="...\ext4.vhdx" -> attach vdisk readonly
-  #            -> compact vdisk -> detach vdisk -> exit
-
-Find the vhdx path (PowerShell):
-  Get-ChildItem -Recurse $env:LOCALAPPDATA\Packages -Filter *.vhdx |
-    Select FullName,@{n='GB';e={[math]::Round($_.Length/1GB,1)}}
-
-Auto-compact on every shutdown — in %UserProfile%\.wslconfig:
-  [experimental]
-  sparseVhd=true
-
-If you use Docker Desktop's WSL integration, its data lives in a SEPARATE vhdx
-(docker_data.vhdx) — compact / set-sparse that one too.
-EOF
+# ---------------- what is left to do on Windows ----------------
+hdr "Next: shrink the .vhdx on Windows"
+spin searching "Asking" "Windows" wait_host "$HOST_PID"
+distro="${WSL_DISTRO_NAME:-<DistroName>}"
+used_b=$(( $(disk_used_kb) * 1024 ))
+while IFS=$'\t' read -r name bytes path; do
+  case "$bytes" in ''|*[!0-9]*) continue ;; esac
+  if [ "$name" = "$distro" ]; then
+    gap=$(( (bytes - used_b) / 1024 )); [ "$gap" -gt 0 ] || gap=0
+    printf '  %-16s %s%s%s  %s on Windows, %s used inside\n' "$name" "$c_cyn" "$(bar $(( used_b / 1024 )) $(( bytes / 1024 )) 24)" "$c_reset" \
+      "$(hkb $(( bytes / 1024 )))" "$(hkb $(( used_b / 1024 )))"
+    say "  Compacting should give back about ${c_grn}$(hkb "$gap")${c_reset}."
+  elif [ "$name" = docker ]; then
+    printf '  %-16s %s on Windows\n' "Docker" "$(hkb $(( bytes / 1024 )))"; docker_vhd=$path
+  fi
+done < "$WORK/host"
+say ""
+para "Freeing space here does not shrink the file on Windows. Save your work, then in PowerShell on Windows (this stops every WSL distro and Docker):"
+say ""
+say "    wsl --shutdown"
+if has_compact; then
+  say "    wsl --manage $distro --compact      # trims and compacts"
+else
+  say "    Optimize-VHD -Path \"<path of ext4.vhdx>\" -Mode Full      # admin, needs Hyper-V"
+  note "  After 'wsl --update' to 2.9.8 or later: wsl --manage $distro --compact"
+fi
+if [ "${docker_kb}" -gt 0 ] || [ -n "${docker_vhd:-}" ]; then
+  say ""
+  para "Docker Desktop keeps its data in a separate file. Quit Docker Desktop first, then as admin:"
+  say "    Optimize-VHD -Path \"${docker_vhd:-<path of docker_data.vhdx>}\" -Mode Full"
+fi
+say ""
+note "Compacting moves blocks inside the file, so it writes to the SSD. Do it after a large cleanup rather than on a schedule."
