@@ -58,10 +58,10 @@ WSL2 ディストロのファイルシステムは、Windows 上の仮想ディ�
 
 ```
 == What can be freed ==
-  safe  Old build output            ████████████████████████████  74.0 GiB
-  safe  Package caches              ███████▎····················  19.2 GiB
-  ask   Docker containers + images  ██▊·························   7.1 GiB
-  ask   Large folders in ~/.cache   ██████████████▏·············  37.4 GiB
+  safe  Old build output            ████████████████████████████  40.0 GiB
+  safe  Package caches              ███████·····················  10.0 GiB
+  ask   Docker containers + images  ███▌························   5.0 GiB
+  ask   Large folders in ~/.cache   ██████████████··············  20.0 GiB
 ```
 
 そのあとカテゴリを順に処理します。*safe* は `y/N` を尋ねます（`--yes` なら自動で実行）。
@@ -103,9 +103,9 @@ WSL2 ディストロのファイルシステムは、Windows 上の仮想ディ�
 削除中のバーは、これまでに増えた空き容量を表します。
 
 ```
-  ✔ Package caches              ████████████████  19.2 GiB
+  ✔ Package caches              ████████████████  10.0 GiB
   ◉ Recent build output               ████              3s
-▒▒    Removing  ███████▊··················  4.1 GiB of 13.6 GiB  …me/you/app/target
+▒▒    Removing  ███████▊··················  3.0 GiB of 10.0 GiB  …me/you/app/target
 ```
 
 終わるまで何も出力しないコマンドは、スピナーと経過時間を表示し、出力は終わってから
@@ -120,8 +120,8 @@ WSL2 ディストロのファイルシステムは、Windows 上の仮想ディ�
 
 ```
 == Done ==
-  ✔ Old build output            ████████████████  74.0 GiB  1:12
-  ✔ Package caches              ████▏···········  19.2 GiB  0:31
+  ✔ Old build output            ████████████████  40.0 GiB  1:12
+  ✔ Package caches              ████············  10.0 GiB  0:31
   · Unused locales              skipped
   2 of 3 done in 2:04
 ```

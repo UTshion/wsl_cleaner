@@ -1190,3 +1190,16 @@ if [ "${docker_kb}" -gt 0 ] || [ -n "${docker_vhd:-}" ]; then
 fi
 say ""
 note "Compacting moves blocks inside the file, so it writes to the SSD. Do it after a large cleanup rather than on a schedule."
+
+# The rest happens on Windows. Offer to open that script, never by itself.
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -x "$SELF_DIR/windows/run-from-wsl.sh" ] && have powershell.exe; then
+  hdr "Windows side"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    note "Preview it with: windows/run-from-wsl.sh --dry-run"
+  else
+    note "windows/CDriveCleaner.ps1 cleans the Windows drives and does the compacting. It opens in its own window and asks before every step."
+    confirm "Open it now (Windows asks for administrator rights)" ask && "$SELF_DIR/windows/run-from-wsl.sh"
+  fi
+fi
+true   # a question answered with no is not an error

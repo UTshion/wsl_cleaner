@@ -6,6 +6,8 @@ The progress bar cells, the spinner frames and the layouts of the measuring
 table, the chart and the closing checklist in `wsl-cleaner.sh` are ported to
 Bash from [cli-kit](https://github.com/benjilx/cli-kit) (`smooth`, `searching`,
 `compacting`, `parallel`, `charts` and `steps`).
+`windows/CDriveCleaner.ps1` ports `smooth`, `searching`, `charts` and `steps` to
+PowerShell.
 
 ```
 MIT License
