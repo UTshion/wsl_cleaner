@@ -1,0 +1,25 @@
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: bash tests/find-windows.sh
+      - run: python3 -m unittest discover -s tests -v
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 5.1 comes with Windows, 7 is the current one
+        shell: [powershell, pwsh]
+    steps:
+      - uses: actions/checkout@v6
+      - run: ${{ matrix.shell }} -NoProfile -ExecutionPolicy Bypass -File tests/windows-language.ps1
+        shell: cmd

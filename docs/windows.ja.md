@@ -47,6 +47,7 @@ powershell -ExecutionPolicy Bypass -File .\CDriveCleaner.ps1
 | `-Drives C,D` | 対象のドライブ。 |
 | `-OrcaRoot <パス>` | Orca の worktree の場所。`%USERPROFILE%\orca\workspaces` と Orca の設定にある場所以外を使うとき。 |
 | `-Ascii` | バーを `#` と `-` で描きます。 |
+| `-Lang ja\|en\|auto` | 表示する言語。`auto` は環境変数 `WSL_CLEANER_LANG`、Windows の表示言語の順に見て、日本語でなければ英語にします。 |
 
 ## レベル
 
