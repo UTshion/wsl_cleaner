@@ -4,7 +4,7 @@
 
 [`windows/CDriveCleaner.ps1`](../windows/CDriveCleaner.ps1) frees space on Windows
 drives, and does the second half of `wsl-cleaner.sh`: it compacts the virtual disks of
-WSL and Docker Desktop. Its messages are in Japanese.
+WSL and Docker Desktop. Its messages are in English or Japanese.
 
 > It has been tested only in a simulated environment (PowerShell 7 on Wine, with fake
 > `wsl`, `docker` and `git` commands), not on a real Windows machine. Start with
@@ -49,6 +49,7 @@ powershell -ExecutionPolicy Bypass -File .\CDriveCleaner.ps1
 | `-Drives C,D` | Drives to work on. |
 | `-OrcaRoot <path>` | Where Orca keeps its worktrees, if not `%USERPROFILE%\orca\workspaces` or the folder in Orca's settings. |
 | `-Ascii` | Draw bars with `#` and `-`. |
+| `-Lang ja\|en\|auto` | Language of the messages. `auto` looks at the environment variable `WSL_CLEANER_LANG`, then at the display language of Windows, and uses English unless that is Japanese. |
 
 ## Levels
 

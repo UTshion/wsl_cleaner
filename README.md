@@ -55,7 +55,23 @@ cd wsl_cleaner
 | `--dry-run` | Preview only. No deletion, no config changes. |
 | `--yes`, `-y` | Auto-run the *safe* categories (old build output, caches); still asks for everything else. |
 | `--include-cuda` | Also offer to remove a system CUDA toolkit (`/opt/cuda`). Off by default. |
+| `--lang ja\|en\|auto` | Language of the messages (default `auto`, see [Language](#language)). |
 | `--help`, `-h` | Show usage. |
+
+## Language
+
+Messages appear in Japanese or English. The first of these that names a language
+decides:
+
+1. `--lang ja` or `--lang en`
+2. the environment variable `WSL_CLEANER_LANG` (`ja`, `en` or `auto`)
+3. the locale: `LC_ALL`, `LC_MESSAGES`, then `LANG` (`LANGUAGE` takes precedence
+   over them, except in the `C` locale)
+4. `LANG` in `/etc/locale.conf` or `/etc/default/locale`, when no locale is set
+
+Any other language gets English. The Windows script follows the first two as `-Lang`
+and `WSL_CLEANER_LANG`, then the display language of Windows. Only the text changes:
+answers such as `y`, options and exit codes are the same in both languages.
 
 ## Environment overrides
 
@@ -67,6 +83,7 @@ cd wsl_cleaner
 | `WSL_CLEANER_ORCA_ROOT` | `~/orca/workspaces` | Where Orca keeps its worktrees. |
 | `WSL_CLEANER_KEEP_LOCALES` | `en C` and your `$LANG` | Space-separated locale prefixes to keep. e.g. `"en ja C"`. |
 | `WSL_CLEANER_EXCLUDE` | (built-in list) | Space-separated dir basenames to never descend into. |
+| `WSL_CLEANER_LANG` | `auto` | Language of the messages: `ja`, `en` or `auto`. |
 | `WSL_CLEANER_GOAL_GB` | `20` | Reclaim goal in GiB. The end-of-run progress bar reaches 100% at this much freed. |
 
 At the end the script prints how much was reclaimed and a bar that fills as you

@@ -20,7 +20,11 @@
 #   ./wsl-cleaner.sh --dry-run       # preview only (no deletion)
 #   ./wsl-cleaner.sh --yes           # auto-run "safe" tiers; still prompts for the rest
 #   ./wsl-cleaner.sh --include-cuda  # also offer to remove a system CUDA toolkit
+#   ./wsl-cleaner.sh --lang ja       # show it in Japanese (ja, en or auto)
 #   ./wsl-cleaner.sh --help
+#
+# Language: --lang, else WSL_CLEANER_LANG, else the locale (LC_ALL, LC_MESSAGES,
+# LANG, /etc/locale.conf). Japanese and English; anything else is English.
 #
 # Environment overrides:
 #   WSL_CLEANER_ROOTS="/path/a:/path/b"   # dirs to scan for projects (default: $HOME)
@@ -44,18 +48,110 @@ DRY_RUN=0
 ASSUME_YES=0
 INCLUDE_CUDA=0
 
+# ---------- language ----------
+# Messages are written in pairs, English first: say "Hello" "こんにちは".
+# Only what people read is translated: answers (y, a, 1 3-5 ...), options and
+# exit codes are the same in both languages.
+
+# lang_of <value> — ja or en. Fails when the value leaves the choice open.
+lang_of() {
+  case "$1" in
+    ''|[Aa][Uu][Tt][Oo]) return 1 ;;
+    [Jj][Aa]|[Jj][Aa][-_.@]*|[Jj]apanese*) echo ja ;;
+    *) echo en ;;
+  esac
+}
+system_lang() {
+  local v="${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" l="${LANGUAGE:-}"
+  # No locale at all, e.g. in a cron job: the one that the distro is set to.
+  [ -n "$v" ] || v=$(sed -n 's/^LANG=//p' /etc/locale.conf /etc/default/locale 2>/dev/null | tr -d \"\' | head -n 1)
+  case "$v" in
+    ''|C|C.*|POSIX) echo en ;;
+    *) lang_of "${l%%:*}" || lang_of "$v" || echo en ;;
+  esac
+}
+# Looked up before the other options, so that their errors are translated too.
+LANG_OPT=auto; v=
 for arg in "$@"; do
+  if [ "$v" = --lang ]; then LANG_OPT="$arg"; v=; continue; fi
+  case "$arg" in --lang) v=--lang ;; --lang=*) LANG_OPT="${arg#*=}" ;; esac
+done
+# Set only when somebody chose it, for the Windows script opened at the end.
+CHOSEN_LANG=$(lang_of "$LANG_OPT" || lang_of "${WSL_CLEANER_LANG:-}")
+UI_LANG="${CHOSEN_LANG:-$(system_lang)}"
+
+# pick_text <English> [Japanese] — puts the one to show into TEXT.
+pick_text() { TEXT="$1"; if [ "$UI_LANG" = ja ] && [ $# -gt 1 ]; then TEXT="$2"; fi; }
+L() { pick_text "$@"; printf '%s' "$TEXT"; }
+die() { pick_text "$@"; printf '%s\n' "$TEXT" >&2; exit 2; }
+
+usage() {
+  if [ "$UI_LANG" != ja ]; then
+    # the comment block at the top, up to the first line that is not a comment
+    awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"
+    return
+  fi
+  cat <<'USAGE'
+
+wsl-cleaner.sh — WSL2 の Linux の中のディスク容量を空ける（先に測り、確認してから削除）
+
+空けられるものをすべて測ってグラフで見せ、項目ごとに掃除します。最後に空いた
+ブロックを解放し、Windows の .vhdx を圧縮できる状態にします。
+
+特徴:
+  - 項目ごとに y/N を確認するまで、何も変更しません。まだ必要かもしれないものは
+    1 件ずつ選べます。
+  - 使用中のものは削除しません。実行中のプロセスが開いているフォルダは飛ばし、
+    最近使ったビルド成果物は --yes でも削除しません。
+  - プロジェクトの場所は決め打ちせず、${HOME}（と WSL_CLEANER_ROOTS で足した場所）の
+    下から探します。WSL2 のどのディストリビューションでも動きます。
+  - 何度実行しても問題ありません。見つからない対象は飛ばします。
+  - --dry-run は、実行する内容を見せるだけで何も削除しません。
+
+使い方:
+  ./wsl-cleaner.sh                 # 測ってから、項目ごとに確認する
+  ./wsl-cleaner.sh --dry-run       # 内容を見るだけ（削除しない）
+  ./wsl-cleaner.sh --yes           # 「安全」の項目は自動で実行し、ほかは確認する
+  ./wsl-cleaner.sh --include-cuda  # システムの CUDA ツールキットの削除も選べるようにする
+  ./wsl-cleaner.sh --lang en       # 英語で表示する（ja、en、auto）
+  ./wsl-cleaner.sh --help
+
+環境変数:
+  WSL_CLEANER_ROOTS="/path/a:/path/b"   # プロジェクトを探す場所（既定: ${HOME}）
+  WSL_CLEANER_STALE_DAYS=14             # この日数さわっていなければ「古い」とみなす
+  WSL_CLEANER_NIX_KEEP_DAYS=14          # これより古い Nix の世代の削除を選べるようにする
+  WSL_CLEANER_KEEP_LOCALES="en ja C"    # 残すロケールの先頭部分
+                                        # （既定: en、C と、自分の ${LANG}）
+  WSL_CLEANER_EXCLUDE="a b"             # 中を探さないフォルダの名前
+  WSL_CLEANER_ORCA_ROOT=/path           # Orca の作業場所（既定: ~/orca/workspaces）
+  WSL_CLEANER_GOAL_GB=20                # 最後のバーが満タンになる量
+  WSL_CLEANER_LANG=ja                   # 表示する言語（ja、en、auto）
+
+表示する言語: --lang、環境変数 WSL_CLEANER_LANG、ロケール（LC_ALL、LC_MESSAGES、
+LANG、/etc/locale.conf）の順に決めます。日本語と英語に対応し、それ以外は英語です。
+
+注意: これで増えるのは WSL の中の空き容量だけです。Windows の .vhdx を実際に縮めるには、
+      最後に表示する Windows 側の手順を実行してください。
+
+ライセンス: MIT（LICENSE を参照）。一部は cli-kit から移植（THIRD_PARTY_NOTICES.md を参照）。
+USAGE
+}
+
+v=
+for arg in "$@"; do
+  if [ "$v" = --lang ]; then arg="--lang=$arg"; v=; fi
   case "$arg" in
+    --lang) v=--lang ;;
+    --lang=ja|--lang=en|--lang=auto) ;;
+    --lang=*) v=--lang; break ;;
     --dry-run) DRY_RUN=1 ;;
     --yes|-y)  ASSUME_YES=1 ;;
     --include-cuda) INCLUDE_CUDA=1 ;;
-    -h|--help)
-      # the comment block at the top, up to the first line that is not a comment
-      awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"
-      exit 0 ;;
-    *) echo "Unknown argument: $arg" >&2; exit 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "Unknown argument: $arg" "不明な引数です: $arg" ;;
   esac
 done
+[ -z "$v" ] || die "--lang must be ja, en or auto" "--lang には ja、en、auto のどれかを指定してください"
 
 # ---------- config (overridable via env) ----------
 # Roots to scan for regenerable project artifacts. Colon-separated. Default: $HOME.
@@ -73,7 +169,7 @@ NIX_KEEP_DAYS="${WSL_CLEANER_NIX_KEEP_DAYS:-14}"
 # "A good result fills the bar." Override with WSL_CLEANER_GOAL_GB.
 GOAL_GB="${WSL_CLEANER_GOAL_GB:-20}"
 for v in "$STALE_DAYS" "$NIX_KEEP_DAYS" "$GOAL_GB"; do
-  case "$v" in ''|*[!0-9]*) echo "Not a whole number: '$v' (check the WSL_CLEANER_* variables)" >&2; exit 2 ;; esac
+  case "$v" in ''|*[!0-9]*) die "Not a whole number: '$v' (check the WSL_CLEANER_* variables)" "整数ではありません: '$v'（WSL_CLEANER_* の環境変数を確認してください）" ;; esac
 done
 # Directory basenames to never descend into (tool internals, caches, VCS, mounts).
 # These hold vendored node_modules / venvs that belong to installed tools, not
@@ -91,22 +187,48 @@ if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
 else
   c_reset=; c_bold=; c_grn=; c_ylw=; c_cyn=; c_dim=; c_red=
 fi
-say()  { printf '%s\n' "$*"; }
-# para <text> [color] — a paragraph, broken between words on a terminal.
-para() {
+# Each takes the text in English and, when it differs, in Japanese.
+say()  { pick_text "$@"; printf '%s\n' "$TEXT"; }
+# A paragraph, broken between words on a terminal.
+para() { pick_text "$@"; _para "$TEXT" ""; }
+note() { pick_text "$@"; _para "$TEXT" "$c_dim"; }
+_para() { # <text> <color>
   local l w=400
   [ "$LIVE" -eq 1 ] && w=$(( $(term_cols) - 3 ))
-  while IFS= read -r l; do printf '  %s%s%s\n' "${2:-}" "$l" "$c_reset"; done < <(printf '%s\n' "$1" | fold -s -w "$w")
+  while IFS= read -r l; do printf '  %s%s%s\n' "$2" "$l" "$c_reset"; done < <(wrap "$1" "$w")
 }
-note() { para "$*" "$c_dim"; }
-hdr()  { printf '\n%s== %s ==%s\n' "$c_bold$c_cyn" "$*" "$c_reset"; }
-ok()   { printf '  %s[ok]%s %s\n'   "$c_grn" "$c_reset" "$*"; }
-skip() { printf '  %s[--]%s %s\n'   "$c_dim" "$c_reset" "$*"; }
-warn() { printf '  %s[!]%s %s\n'    "$c_ylw" "$c_reset" "$*"; }
+hdr()  { pick_text "$@"; printf '\n%s== %s ==%s\n' "$c_bold$c_cyn" "$TEXT" "$c_reset"; }
+ok()   { pick_text "$@"; printf '  %s[ok]%s %s\n'   "$c_grn" "$c_reset" "$TEXT"; }
+skip() { pick_text "$@"; printf '  %s[--]%s %s\n'   "$c_dim" "$c_reset" "$TEXT"; }
+warn() { pick_text "$@"; printf '  %s[!]%s %s\n'    "$c_ylw" "$c_reset" "$TEXT"; }
+
+# Columns that <text> takes on the terminal: Japanese characters are 3 bytes in
+# UTF-8 and two columns wide. Counted in bytes, so the locale does not matter.
+text_width() { local LC_ALL=C a; a="${1//[! -~]/}"; printf '%s' $(( ${#a} + (${#1} - ${#a}) * 2 / 3 )); }
+# pad <text> <columns> — text filled up with spaces on the right.
+pad() { local n=$(( $2 - $(text_width "$1") )); [ "$n" -gt 0 ] || n=0; printf '%s%*s' "$1" "$n" ''; }
+# wrap <text> <columns> — lines no wider than that. fold counts bytes and would
+# cut Japanese characters in half, so Japanese is broken here: anywhere except
+# inside a word of Latin letters or before closing punctuation.
+wrap() {
+  local t="$1" line="" n=0 tok k one=あ
+  if [ "$UI_LANG" != ja ]; then printf '%s\n' "$t" | fold -s -w "$2"; return; fi
+  [ "${#one}" -eq 1 ] || { printf '%s\n' "$t"; return; }   # not a UTF-8 locale
+  while [ -n "$t" ]; do
+    tok="${t%%[! -~]*}"; tok="${tok%% *}"
+    if [ -n "$tok" ]; then k=${#tok}; else tok="${t:0:1}"; k=2; [ "$tok" = " " ] && k=1; fi
+    t="${t#"$tok"}"
+    if [ $(( n + k )) -gt "$2" ] && [ -n "$line" ]; then
+      case "$tok" in 、|。|）|」) ;; *) printf '%s\n' "$line"; line=""; n=0; [ "$tok" = " " ] && continue ;; esac
+    fi
+    line+="$tok"; n=$(( n + k ))
+  done
+  printf '%s\n' "$line"
+}
 
 have() { command -v "$1" >/dev/null 2>&1; }
 has_tty() { { : </dev/tty; } 2>/dev/null; }
-disk_line() { df -h / | awk 'NR==2{printf "used %s / free %s (%s)\n",$3,$4,$5}'; }
+disk_line() { df -h / | awk -v f="$(L 'used %s / free %s (%s)' '使用 %s / 空き %s（使用率 %s）')" 'NR==2{printf f "\n",$3,$4,$5}'; }
 # Used space on / in KiB (portable via POSIX df -k).
 disk_used_kb() { df -k / | awk 'NR==2{print $3}'; }
 
@@ -195,9 +317,9 @@ fit() {
 item() {
   local name="${2%%  (*}" extra=""
   [ "$name" != "$2" ] && extra="(${2#*  (}"
-  if [ "${#2}" -le "$3" ]; then printf '%s%s%s%s%s\n' "$1" "$name" "$c_dim" "${extra:+  $extra}" "$c_reset"; return; fi
+  if [ "$(text_width "$2")" -le "$3" ]; then printf '%s%s%s%s%s\n' "$1" "$name" "$c_dim" "${extra:+  $extra}" "$c_reset"; return; fi
   printf '%s%s\n' "$1" "$(fit "$name" "$3")"
-  [ -z "$extra" ] || printf '%s\n' "$extra" | fold -s -w $(( $3 + 18 )) | sed "s/^/         $c_dim/; s/\$/$c_reset/"
+  [ -z "$extra" ] || wrap "$extra" $(( $3 + 18 )) | sed "s/^/         $c_dim/; s/\$/$c_reset/"
 }
 
 # spin <searching|compacting> <label> <detail> <command...>
@@ -207,14 +329,15 @@ spin() {
   local kind="$1" label="$2" detail="$3"; shift 3
   if [ "$LIVE" -eq 0 ]; then ( "$@" ); return; fi
   local -n frames="SPIN_$kind"
-  local pid rc i=0 cols w=0 count="" d t0=$SECONDS freed=0
+  local pid rc i=0 cols w=0 count="" d t0=$SECONDS freed=0 lw of
   # A background job ignores Ctrl+C by default; the command must still get it.
   { trap - INT; "$@"; } 3>&- &
   pid=$!
   while [ "$i" -lt 15 ] && kill -0 "$pid" 2>/dev/null; do i=$(( i + 1 )); sleep 0.02; done
   if kill -0 "$pid" 2>/dev/null; then
     cols=$(term_cols)
-    w=$(( cols - ${#label} - 40 )); [ "$w" -gt 26 ] && w=26; [ "$w" -lt 8 ] && w=0
+    lw=$(text_width "$label"); of=$(L of /)
+    w=$(( cols - lw - 40 )); [ "$w" -gt 26 ] && w=26; [ "$w" -lt 8 ] && w=0
     i=0
     while kill -0 "$pid" 2>/dev/null; do
       if [ "$GOAL_KB" -gt 0 ]; then
@@ -222,7 +345,7 @@ spin() {
         if [ $(( i % 5 )) -eq 0 ]; then
           freed=$(( GOAL_FROM - $(disk_used_kb) )); [ "$freed" -lt 0 ] && freed=0
           [ "$freed" -gt "$GOAL_KB" ] && freed=$GOAL_KB
-          count="$(hkb "$freed") of $(hkb "$GOAL_KB")"
+          count="$(hkb "$freed") $of $(hkb "$GOAL_KB")"
           [ "$w" -gt 0 ] && count="$c_cyn$(bar "$freed" "$GOAL_KB" "$w")$c_reset  $count"
           d=$(( w + 24 ))
         fi
@@ -234,7 +357,7 @@ spin() {
         count=$(clock $(( SECONDS - t0 ))); d=${#count}
       fi
       printf '\r\e[2K%s%s%s  %s  %s  %s%s%s' "$c_cyn" "${frames[$(( i % ${#frames[@]} ))]}" "$c_reset" \
-        "$label" "$count" "$c_dim" "$(fit "$detail" $(( cols - ${#label} - d - 11 )))" "$c_reset" >&3
+        "$label" "$count" "$c_dim" "$(fit "$detail" $(( cols - lw - d - 11 )))" "$c_reset" >&3
       i=$(( i + 1 )); sleep 0.1
     done
     printf '\r\e[2K' >&3
@@ -252,7 +375,7 @@ _cleanup() {
   taskbar
   rm -rf -- "$WORK"
 }
-_stop() { printf '\n'; warn "interrupted."; exit "$1"; }
+_stop() { printf '\n'; warn "interrupted." "中断しました。"; exit "$1"; }
 trap _cleanup EXIT
 trap '_stop 130' INT
 trap '_stop 143' TERM
@@ -273,36 +396,39 @@ draw_bar() {
 # ---------- asking ----------
 RAN=0   # set to 1 when the current category did something
 
-# confirm "title" <safe|ask> — with --yes, "safe" runs by itself; "ask" always asks.
+# confirm "title" <safe|ask> "質問" — with --yes, "safe" runs by itself; "ask" always
+# asks. The English title becomes a question here, the Japanese one already is.
 confirm() {
-  local title="$1" kind="${2:-ask}" ans
+  local title kind="$2" ans
+  title=$(L "$1" "$3")
   if [ "$DRY_RUN" -eq 1 ]; then
-    printf '  %s[dry-run]%s %s -> preview only\n' "$c_ylw" "$c_reset" "$title"
+    printf '  %s[dry-run]%s %s -> %s\n' "$c_ylw" "$c_reset" "$title" "$(L "preview only" "表示だけで、実行しません")"
     return 0
   fi
   if [ "$ASSUME_YES" -eq 1 ] && [ "$kind" = safe ]; then
-    printf '  %s[--yes]%s %s -> auto\n' "$c_grn" "$c_reset" "$title"
+    printf '  %s[--yes]%s %s -> %s\n' "$c_grn" "$c_reset" "$title" "$(L auto 自動で実行)"
     RAN=1; return 0
   fi
-  if ! has_tty; then skip "needs an answer, but there is no terminal: $title"; return 1; fi
-  printf '  %s?%s %s? [y/N] ' "$c_ylw" "$c_reset" "$title"
+  if ! has_tty; then skip "needs an answer, but there is no terminal: $title" "確認が必要ですが、端末がありません: $title"; return 1; fi
+  printf '  %s?%s %s [y/N] ' "$c_ylw" "$c_reset" "$(L "$title?" "$title")"
   read -r ans </dev/tty || return 1
-  [[ "$ans" =~ ^[Yy]$ ]] || { skip "skipped"; return 1; }
+  [[ "$ans" =~ ^[Yy]$ ]] || { skip "skipped" "飛ばしました"; return 1; }
   RAN=1
 }
 
-# pick "question" <file> — the file has one line per item: <KiB>\t<label>\t<id>.
+# pick "question" <file> "質問" — the file has one line per item: <KiB>\t<label>\t<id>.
 # Shows them largest first and asks which to remove. PICKED gets the ids.
 PICKED=(); PICKED_KB=0
 pick() {
-  local q="$1" n=0 max=0 kb label id ans tok a b i lw=200 show=25 rows=() ids=() kbs=()
+  local q n=0 max=0 kb label id ans tok a b i lw=200 show=25 rows=() ids=() kbs=()
+  q=$(L "$1" "$3")
   PICKED=(); PICKED_KB=0
   while IFS=$'\t' read -r kb label id; do
     [ -n "$id" ] || continue
     rows+=("$label"); ids+=("$id"); kbs+=("$kb"); n=$(( n + 1 ))
     [ "$kb" -gt "$max" ] && max=$kb
   done < <(sort -t$'\t' -k1,1nr "$2")
-  [ "$n" -gt 0 ] || { skip "nothing found"; return 1; }
+  [ "$n" -gt 0 ] || { skip "nothing found" "見つかりませんでした"; return 1; }
   [ "$LIVE" -eq 1 ] && lw=$(( $(term_cols) - 30 ))
   i=0
   while [ "$i" -lt "$n" ] && [ "$i" -lt "$show" ]; do
@@ -310,13 +436,13 @@ pick() {
       "${rows[$i]}" "$lw"
     i=$(( i + 1 ))
   done
-  [ "$n" -gt "$show" ] && note "... and $(( n - show )) smaller ones"
-  if [ "$DRY_RUN" -eq 1 ]; then warn "[dry-run] would ask which of these to remove"; return 1; fi
-  if ! has_tty; then skip "needs an answer, but there is no terminal"; return 1; fi
-  printf '  %s?%s %s (e.g. 1 3-5, a = all, Enter = none) ' "$c_ylw" "$c_reset" "$q"
+  [ "$n" -gt "$show" ] && note "... and $(( n - show )) smaller ones" "... ほかに、もっと小さいものが $(( n - show )) 件"
+  if [ "$DRY_RUN" -eq 1 ]; then warn "[dry-run] would ask which of these to remove" "[dry-run] 実際には、この中のどれを削除するかを聞きます"; return 1; fi
+  if ! has_tty; then skip "needs an answer, but there is no terminal" "確認が必要ですが、端末がありません"; return 1; fi
+  printf '  %s?%s %s %s ' "$c_ylw" "$c_reset" "$q" "$(L "(e.g. 1 3-5, a = all, Enter = none)" "（例: 1 3-5、a = すべて、Enter = なし）")"
   read -r ans </dev/tty || return 1
   case "$ans" in
-    '') skip "skipped"; return 1 ;;
+    '') skip "skipped" "飛ばしました"; return 1 ;;
     a|A|all) ans="1-$n" ;;
   esac
   local -A want=()
@@ -328,7 +454,7 @@ pick() {
         continue
       fi
     fi
-    warn "not in the list: $tok. Nothing was removed."; return 1
+    warn "not in the list: $tok. Nothing was removed." "一覧にない番号です: ${tok}。何も削除していません。"; return 1
   done
   for (( i = 1; i <= n; i++ )); do
     [ -n "${want[$i]:-}" ] || continue
@@ -352,14 +478,15 @@ in_use() {
 rm_path() {
   local p="$1" kb="${2:-}"
   # an absolute path at least two levels deep, and never $HOME or a parent of it
-  case "$p" in /*/*) ;; *) warn "refusing to remove: $p"; return 1 ;; esac
-  case "$HOME/" in "${p%/}"/*) warn "refusing to remove: $p"; return 1 ;; esac
-  if [ ! -e "$p" ] && [ ! -L "$p" ]; then skip "not present: $(tilde "$p")"; return; fi
+  case "$p" in /*/*) ;; *) warn "refusing to remove: $p" "削除できない場所です: $p"; return 1 ;; esac
+  case "$HOME/" in "${p%/}"/*) warn "refusing to remove: $p" "削除できない場所です: $p"; return 1 ;; esac
+  if [ ! -e "$p" ] && [ ! -L "$p" ]; then skip "not present: $(tilde "$p")" "ありません: $(tilde "$p")"; return; fi
   [ -n "$kb" ] || kb=$(du_kb "$p")
-  if in_use "$p"; then skip "in use, kept ($(hkb "$kb")): $(tilde "$p")"; return; fi
-  if [ "$DRY_RUN" -eq 1 ]; then warn "[dry-run] would remove ($(hkb "$kb")): $(tilde "$p")"; return; fi
-  if spin compacting "Removing" "$(tilde "$p")" rm -rf -- "$p"; then ok "removed ($(hkb "$kb")): $(tilde "$p")"
-  else warn "could not remove all of: $(tilde "$p")"; fi
+  local size name; size=$(hkb "$kb"); name=$(tilde "$p")
+  if in_use "$p"; then skip "in use, kept ($size): $name" "使用中のため、残しました ($size): $name"; return; fi
+  if [ "$DRY_RUN" -eq 1 ]; then warn "[dry-run] would remove ($size): $name" "[dry-run] 削除対象 ($size): $name"; return; fi
+  if spin compacting "$(L Removing 削除中)" "$name" rm -rf -- "$p"; then ok "removed ($size): $name" "削除しました ($size): $name"
+  else warn "could not remove all of: $name" "一部を削除できませんでした: $name"; fi
 }
 # rm_all <total KiB> <path...> — one bar over all of them, by how much is freed.
 rm_all() {
@@ -384,9 +511,9 @@ run_quiet() {
   if [ "$1" = sudo ] && ! sudo -n true 2>/dev/null; then run_cmd "$@"; return; fi
   say "  ${c_dim}\$ $*${c_reset}"
   local out rc
-  out=$(spin compacting "Running" "$*" "$@" 2>&1); rc=$?
+  out=$(spin compacting "$(L Running 実行中)" "$*" "$@" 2>&1); rc=$?
   [ -n "$out" ] && printf '%s\n' "$out" | tail -n 4 | sed 's/^/    /'
-  [ "$rc" -eq 0 ] || warn "exit code $rc: $1"
+  [ "$rc" -eq 0 ] || warn "exit code $rc: $1" "終了コード $rc: $1"
   return "$rc"
 }
 
@@ -397,10 +524,10 @@ SUDO_STATE=""
 need_sudo() {
   [ "$DRY_RUN" -eq 1 ] && return 0
   sudo -n true 2>/dev/null && return 0
-  [ "$SUDO_STATE" = no ] && { skip "sudo not available"; return 1; }
+  [ "$SUDO_STATE" = no ] && { skip "sudo not available" "sudo を使えません"; return 1; }
   # shellcheck disable=SC2024  # sudo itself reads the password here
   if have sudo && has_tty && sudo -v </dev/tty; then return 0; fi
-  SUDO_STATE=no; warn "sudo unavailable or auth failed; skipping."; return 1
+  SUDO_STATE=no; warn "sudo unavailable or auth failed; skipping." "sudo を使えないか、認証に失敗しました。飛ばします。"; return 1
 }
 
 CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
@@ -538,27 +665,38 @@ rm_list() {
 }
 
 # ================================================================
-# Categories. add_cat <key> <tier> <where> <name> <description>
+# Categories. add_cat <key> <tier> <where> <name> <description> <名前> <説明>
 #   tier   safe (regenerable, --yes runs it) or ask (always asks)
 #   where  the disk that gains the space: wsl, docker or - (none)
 #   scan_<key> prints the KiB that could be freed; run_<key> asks and cleans
 # ================================================================
 KEYS=(); declare -A TIER WHERE NAME DESC SIZE RESULT FREED TOOK
-add_cat() { KEYS+=("$1"); TIER[$1]=$2; WHERE[$1]=$3; NAME[$1]=$4; DESC[$1]=$5; SIZE[$1]=0; RESULT[$1]=none; FREED[$1]=0; TOOK[$1]=0; }
+add_cat() { KEYS+=("$1"); TIER[$1]=$2; WHERE[$1]=$3; NAME[$1]=$(L "$4" "$6"); DESC[$1]=$(L "$5" "$7"); SIZE[$1]=0; RESULT[$1]=none; FREED[$1]=0; TOOK[$1]=0; }
 
 # ---------------- safe ----------------
 add_cat build safe wsl "Old build output" \
-  "Rust target/, .next, .turbo, .mypy_cache ... of projects untouched for $STALE_DAYS+ days; rebuilt on the next build"
+  "Rust target/, .next, .turbo, .mypy_cache ... of projects untouched for $STALE_DAYS+ days; rebuilt on the next build" \
+  "古いビルド成果物" \
+  "$STALE_DAYS 日以上さわっていないプロジェクトの Rust の target/、.next、.turbo、.mypy_cache など。次のビルドで作り直されます"
 scan_build() { projects build stale > "$WORK/build"; sum_kb < "$WORK/build"; }
-run_build() { confirm "Remove $(wc -l < "$WORK/build") old build folders" safe && rm_list "$WORK/build"; }
+run_build() {
+  local n; n=$(wc -l < "$WORK/build")
+  confirm "Remove $n old build folders" safe "古いビルド成果物 $n 件を削除しますか？" && rm_list "$WORK/build"
+}
 
 add_cat node safe wsl "Old node_modules" \
-  "projects untouched for $STALE_DAYS+ days that have a lockfile; restore with npm ci / pnpm i / bun i"
+  "projects untouched for $STALE_DAYS+ days that have a lockfile; restore with npm ci / pnpm i / bun i" \
+  "古い node_modules" \
+  "$STALE_DAYS 日以上さわっておらず、ロックファイルのあるプロジェクトのもの。npm ci / pnpm i / bun i で戻せます"
 scan_node() { projects node stale > "$WORK/node"; sum_kb < "$WORK/node"; }
-run_node() { confirm "Remove $(wc -l < "$WORK/node") old node_modules" safe && rm_list "$WORK/node"; }
+run_node() {
+  local n; n=$(wc -l < "$WORK/node")
+  confirm "Remove $n old node_modules" safe "古い node_modules $n 件を削除しますか？" && rm_list "$WORK/node"
+}
 
 add_cat caches safe wsl "Package caches" \
-  "uv, npm, bun, pnpm, pip, Go, cargo, Nix downloads; fetched again when needed"
+  "uv, npm, bun, pnpm, pip, Go, cargo, Nix downloads; fetched again when needed" \
+  "パッケージキャッシュ" "uv、npm、bun、pnpm、pip、Go、cargo、Nix のダウンロード。必要になれば取り直します"
 UV_DIR="${UV_CACHE_DIR:-$CACHE_HOME/uv}"
 GO_BUILD="${GOCACHE:-$CACHE_HOME/go-build}"
 GO_MOD="${GOMODCACHE:-${GOPATH:-$HOME/go}/pkg/mod}"
@@ -569,7 +707,7 @@ scan_caches() {
 # Tools from a Nix dev shell are often not on PATH here. Their caches are plain
 # folders then, except for the pnpm store, which projects link into.
 run_caches() {
-  confirm "Clean package caches" safe || return
+  confirm "Clean package caches" safe "パッケージキャッシュを掃除しますか？" || return
   rm -f "$WORK/open"
   # uv waits up to 5 minutes for other uv processes by default
   if [ -d "$UV_DIR" ]; then if have uv; then UV_LOCK_TIMEOUT="${UV_LOCK_TIMEOUT:-60}" run_quiet uv cache clean; else rm_path "$UV_DIR"; fi; fi
@@ -589,7 +727,8 @@ run_caches() {
   if [ -d "$CACHE_HOME/nix" ]; then rm_path "$CACHE_HOME/nix"; fi
 }
 
-add_cat logs safe wsl "Editor server logs" "VS Code / Cursor remote logs older than 2 days"
+add_cat logs safe wsl "Editor server logs" "VS Code / Cursor remote logs older than 2 days" \
+  "エディタのサーバログ" "VS Code / Cursor のリモート側のログのうち、2 日より古いもの"
 _old_logs() {
   local b
   for b in "$HOME/.vscode-server/data/logs" "$HOME/.cursor-server/data/logs"; do
@@ -597,9 +736,10 @@ _old_logs() {
   done
 }
 scan_logs() { _old_logs | while IFS= read -r p; do printf '%s\t%s\t%s\n' "$(du_kb "$p")" "$p" "$p"; done > "$WORK/logs"; sum_kb < "$WORK/logs"; }
-run_logs() { confirm "Remove old editor server logs" safe && rm_list "$WORK/logs"; }
+run_logs() { confirm "Remove old editor server logs" safe "エディタのサーバの古いログを削除しますか？" && rm_list "$WORK/logs"; }
 
-add_cat dbuild safe docker "Docker build cache" "build cache and untagged images; containers and tagged images are not touched"
+add_cat dbuild safe docker "Docker build cache" "build cache and untagged images; containers and tagged images are not touched" \
+  "Docker のビルドキャッシュ" "ビルドキャッシュと、タグのないイメージ。コンテナとタグ付きのイメージには触れません"
 docker_up() { have docker && docker info >/dev/null 2>&1; }
 # "12.3GB" (docker's SI units) on stdin, one per line -> KiB in total
 _si_kb() {
@@ -611,14 +751,15 @@ docker_used_kb() { docker system df --format '{{.Size}}' 2>/dev/null | _si_kb; }
 _docker_df() { docker system df --format $'{{.Type}}\t{{.Reclaimable}}' 2>/dev/null | awk -F'\t' -v t="$1" '$1 == t { print $2 }'; }
 scan_dbuild() { docker_up || { echo 0; return; }; _docker_df "Build Cache" | _si_kb; }
 run_dbuild() {
-  confirm "Clean the Docker build cache" safe || return
+  confirm "Clean the Docker build cache" safe "Docker のビルドキャッシュを掃除しますか？" || return
   run_quiet docker buildx prune -af
   run_quiet docker image prune -f      # untagged images only
 }
 
 # ---------------- ask ----------------
 add_cat ditems ask docker "Docker containers + images" \
-  "stopped containers, then images no container uses; you pick. Volumes are never removed"
+  "stopped containers, then images no container uses; you pick. Volumes are never removed" \
+  "Docker のコンテナとイメージ" "停止中のコンテナと、どのコンテナも使っていないイメージ。自分で選びます。ボリュームは削除しません"
 _stopped() {
   docker ps -a --filter status=exited --filter status=created --filter status=dead \
     --format $'{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Size}}' --size 2>/dev/null
@@ -640,8 +781,9 @@ scan_ditems() {
 run_ditems() {
   local id tag sz since vol
   if [ -s "$WORK/containers" ]; then
-    para "Stopped containers. What they wrote outside a volume is lost with them:"
-    if pick "Remove which containers?" "$WORK/containers"; then
+    para "Stopped containers. What they wrote outside a volume is lost with them:" \
+      "停止中のコンテナ。ボリュームの外に書いたものは、一緒に消えます:"
+    if pick "Remove which containers?" "$WORK/containers" "どのコンテナを削除しますか？"; then
       run_quiet docker rm "${PICKED[@]}"
     fi
   fi
@@ -651,20 +793,25 @@ run_ditems() {
     printf '%s\t%s\t%s\n' "$(printf '%s\n' "$sz" | _si_kb)" "$tag  ($since)" "$tag"
   done < <(_unused_images) > "$WORK/images"
   if [ -s "$WORK/images" ]; then
-    para "Images that no container uses, not even a stopped one (sizes include shared layers):"
-    pick "Remove which images?" "$WORK/images" && run_quiet docker image rm "${PICKED[@]}"
+    para "Images that no container uses, not even a stopped one (sizes include shared layers):" \
+      "停止中のものも含め、どのコンテナも使っていないイメージ（サイズには共有のレイヤーも入ります）:"
+    pick "Remove which images?" "$WORK/images" "どのイメージを削除しますか？" && run_quiet docker image rm "${PICKED[@]}"
   fi
   vol=$(_docker_df "Local Volumes")
-  [ -n "$vol" ] && note "Unused volumes hold $vol. They are kept, because they may be databases."
+  [ -n "$vol" ] && note "Unused volumes hold $vol. They are kept, because they may be databases." \
+    "使っていないボリュームが $vol あります。データベースかもしれないため、残します。"
 }
 
 add_cat recent ask wsl "Recent build output" \
-  "build folders and node_modules of projects in use in the last $STALE_DAYS days; removing one costs a full rebuild"
+  "build folders and node_modules of projects in use in the last $STALE_DAYS days; removing one costs a full rebuild" \
+  "最近のビルド成果物" \
+  "この $STALE_DAYS 日に使ったプロジェクトのビルド先と node_modules。削除すると、全体のビルドし直しになります"
 scan_recent() { projects 'build|node' recent > "$WORK/recent"; sum_kb < "$WORK/recent"; }
-run_recent() { pick "Remove which?" "$WORK/recent" && rm_all "$PICKED_KB" "${PICKED[@]}"; }
+run_recent() { pick "Remove which?" "$WORK/recent" "どれを削除しますか？" && rm_all "$PICKED_KB" "${PICKED[@]}"; }
 
 add_cat envs ask wsl "Project environments" \
-  "Python .venv, Lean .lake, Terraform providers; large downloads to restore"
+  "Python .venv, Lean .lake, Terraform providers; large downloads to restore" \
+  "プロジェクトの環境" "Python の .venv、Lean の .lake、Terraform のプロバイダ。戻すには大きなダウンロードが必要です"
 scan_envs() {
   local kb label p
   projects env '.*' | while IFS=$'\t' read -r kb label p; do
@@ -672,16 +819,17 @@ scan_envs() {
       */.lake|*/providers) ;;
       *) local d=${p%/*}
          [ -f "$d/uv.lock" ] || [ -f "$d/requirements.txt" ] || [ -f "$d/pyproject.toml" ] || [ -f "$d/Pipfile.lock" ] \
-           || label="$label  (no manifest: may not be restorable)" ;;
+           || label="$label  ($(L "no manifest: may not be restorable" "依存関係のファイルがなく、戻せないかもしれません"))" ;;
     esac
     printf '%s\t%s\t%s\n' "$kb" "$label" "$p"
   done > "$WORK/envs"
   sum_kb < "$WORK/envs"
 }
-run_envs() { pick "Remove which?" "$WORK/envs" && rm_all "$PICKED_KB" "${PICKED[@]}"; }
+run_envs() { pick "Remove which?" "$WORK/envs" "どれを削除しますか？" && rm_all "$PICKED_KB" "${PICKED[@]}"; }
 
 add_cat bigcache ask wsl "Large folders in ~/.cache" \
-  "100 MiB and up, plus the Trash; models from Hugging Face are listed one by one"
+  "100 MiB and up, plus the Trash; models from Hugging Face are listed one by one" \
+  "~/.cache の大きなフォルダ" "100 MiB 以上のものと、ゴミ箱。Hugging Face のモデルは 1 つずつ並べます"
 scan_bigcache() {
   local d
   {
@@ -697,10 +845,12 @@ scan_bigcache() {
     | awk -F'\t' -v OFS='\t' -v h="$HOME/" '$1 >= 102400 { l = $2; if (index(l, h) == 1) l = "~/" substr(l, length(h) + 1); print $1, l, $2 }' > "$WORK/bigcache"
   sum_kb < "$WORK/bigcache"
 }
-run_bigcache() { pick "Remove which?" "$WORK/bigcache" && rm_all "$PICKED_KB" "${PICKED[@]}"; }
+run_bigcache() { pick "Remove which?" "$WORK/bigcache" "どれを削除しますか？" && rm_all "$PICKED_KB" "${PICKED[@]}"; }
 
 add_cat oldver ask wsl "Old tool versions" \
-  "earlier versions of Claude Code, cursor-agent, the editor servers and Orca's server; the ones in use are not listed"
+  "earlier versions of Claude Code, cursor-agent, the editor servers and Orca's server; the ones in use are not listed" \
+  "古いバージョンのツール" \
+  "Claude Code、cursor-agent、エディタのサーバ、Orca のサーバの前のバージョン。使用中のものは並べません"
 scan_oldver() {
   local base v links newest
   links=$(find "$HOME/.local/bin" -maxdepth 1 -type l -printf '%l\n' 2>/dev/null)
@@ -733,10 +883,11 @@ _old_orcad() {
     printf '%s\t%s\t%s\n' "$(du_kb "$d")" "$(tilde "$d")" "$d"
   done
 }
-run_oldver() { pick "Remove which?" "$WORK/oldver" && rm_all "$PICKED_KB" "${PICKED[@]}"; }
+run_oldver() { pick "Remove which?" "$WORK/oldver" "どれを削除しますか？" && rm_all "$PICKED_KB" "${PICKED[@]}"; }
 
 add_cat orca ask wsl "Orca workspaces" \
-  "Git worktrees Orca made for finished tasks; only clean ones can be picked, and their branches stay"
+  "Git worktrees Orca made for finished tasks; only clean ones can be picked, and their branches stay" \
+  "Orca の worktree" "終わったタスクの git worktree。変更の残っていないものだけを選べます。ブランチは残ります"
 ORCA_ROOT="${WSL_CLEANER_ORCA_ROOT:-$HOME/orca/workspaces}"
 # Worktrees with uncommitted files, or with commits that no branch holds, go to
 # orca.keep: they are shown but cannot be picked.
@@ -755,49 +906,52 @@ scan_orca() {
     ign=$(git -C "$w" status --porcelain --ignored 2>/dev/null | grep -c '^!!')
     days=$(( ( $(date +%s) - $(git -C "$w" log -1 --format=%ct 2>/dev/null || echo 0) ) / 86400 ))
     why=""
-    [ "$dirty" -gt 0 ] && why="$dirty uncommitted"
-    [ -z "$b" ] && [ "$ahead" -gt 0 ] && why="commits on no branch"
+    [ "$dirty" -gt 0 ] && why=$(L "$dirty uncommitted" "未コミット $dirty 件")
+    [ -z "$b" ] && [ "$ahead" -gt 0 ] && why=$(L "commits on no branch" "どのブランチにもないコミットあり")
     if [ -n "$why" ]; then printf '%s  (%s)\n' "$(tilde "$w")" "$why" >> "$WORK/orca.keep"; continue; fi
-    why="last commit $days days ago"
-    [ "$ahead" -gt 0 ] && why+=", $ahead unpushed commits stay on $b"
-    [ "$ign" -gt 0 ] && why+=", $ign ignored files or folders are lost"
+    why=$(L "last commit $days days ago" "最後のコミットは $days 日前")
+    [ "$ahead" -gt 0 ] && why+=$(L ", $ahead unpushed commits stay on $b" "、未 push のコミット $ahead 件は $b に残る")
+    [ "$ign" -gt 0 ] && why+=$(L ", $ign ignored files or folders are lost" "、git 管理外のファイルやフォルダ $ign 件は消える")
     printf '%s\t%s  (%s)\t%s\n' "$(du_kb "$w")" "${w#"$ORCA_ROOT"/}" "$why" "$main|$w" >> "$WORK/orca"
   done
   # what Orca renamed for deletion and then could not finish deleting
   find "$ORCA_ROOT" -mindepth 1 -maxdepth 2 -type d -regextype posix-extended \
     -regex '.*/\.orca-trash-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' -print 2>/dev/null | while IFS= read -r w; do
-    printf '%s\t%s  (left over from a worktree Orca removed)\t%s\n' "$(du_kb "$w")" "${w#"$ORCA_ROOT"/}" "$w" >> "$WORK/orca"
+    printf '%s\t%s  (%s)\t%s\n' "$(du_kb "$w")" "${w#"$ORCA_ROOT"/}" \
+      "$(L "left over from a worktree Orca removed" "Orca が削除した worktree の残り")" "$w" >> "$WORK/orca"
   done
   sum_kb < "$WORK/orca"
 }
 run_orca() {
   local x w
   if [ -s "$WORK/orca.keep" ]; then
-    say "  Kept, because work would be lost:"; sed 's/^/    /' "$WORK/orca.keep"
+    say "  Kept, because work would be lost:" "  作業が失われるため、残すもの:"; sed 's/^/    /' "$WORK/orca.keep"
   fi
-  pick "Remove which worktrees?" "$WORK/orca" || return
+  pick "Remove which worktrees?" "$WORK/orca" "どの worktree を削除しますか？" || return
   rm -f "$WORK/open"
   for x in "${PICKED[@]}"; do
     w=${x#*|}
     if [ "$w" = "$x" ]; then rm_path "$x"; continue; fi
-    if in_use "$w"; then skip "in use, kept: $(tilde "$w")"; continue; fi
+    if in_use "$w"; then skip "in use, kept: $(tilde "$w")" "使用中のため、残しました: $(tilde "$w")"; continue; fi
     # without --force, so that git itself refuses if something changed since
     run_quiet git -C "${x%%|*}" worktree remove -- "$w"
   done
 }
 
 add_cat gitgc ask wsl "Large Git repositories" \
-  "'git gc' where .git is over 100 MiB. History is not rewritten; how much it frees is only known afterwards"
+  "'git gc' where .git is over 100 MiB. History is not rewritten; how much it frees is only known afterwards" \
+  "大きな Git リポジトリ" ".git が 100 MiB を超えるところで 'git gc' を実行します。履歴は書き換えません。空く量は実行するまで分かりません"
 scan_gitgc() { projects git - | awk -F'\t' -v OFS='\t' '$1 >= 102400 { sub(/\/\.git$/, "", $2); sub(/\/\.git$/, "", $3); print }' > "$WORK/gitgc"; echo 0; }
 # Plain gc: --aggressive rewrites every pack for little gain, and --prune=now can
 # damage a repository that another process is writing to.
 run_gitgc() {
   local r
-  pick "Run 'git gc' in which?" "$WORK/gitgc" || return
+  pick "Run 'git gc' in which?" "$WORK/gitgc" "どれで 'git gc' を実行しますか？" || return
   for r in "${PICKED[@]}"; do run_quiet git -C "$r" gc; done
 }
 
-add_cat pkgs ask wsl "Distro package cache" "downloaded packages; the installed version of each stays"
+add_cat pkgs ask wsl "Distro package cache" "downloaded packages; the installed version of each stays" \
+  "OS のパッケージ" "ダウンロード済みのパッケージ。入っているバージョンのものは残します"
 PACMAN_CACHE=/var/cache/pacman/pkg
 scan_pkgs() {
   if have paccache; then
@@ -815,29 +969,31 @@ scan_pkgs() {
 run_pkgs() {
   local orphans
   if have pacman; then
-    confirm "Clean the pacman cache" ask || return
+    confirm "Clean the pacman cache" ask "pacman のキャッシュを掃除しますか？" || return
     need_sudo || return
     if have paccache; then
       run_quiet sudo paccache -rk1     # one version of each installed package
       run_quiet sudo paccache -ruk0    # nothing of packages that are gone
     else
-      note "install pacman-contrib to also drop older versions of installed packages"
+      note "install pacman-contrib to also drop older versions of installed packages" \
+        "pacman-contrib を入れると、入っているパッケージの古いバージョンも削除できます"
       run_quiet sudo pacman -Sc --noconfirm
     fi
     orphans=$(pacman -Qtdq 2>/dev/null || true)
     if [ -n "$orphans" ]; then
-      say "  Packages that nothing depends on any more:"; printf '%s\n' "$orphans" | sed 's/^/    /'
+      say "  Packages that nothing depends on any more:" "  もう何からも必要とされていないパッケージ:"; printf '%s\n' "$orphans" | sed 's/^/    /'
       # shellcheck disable=SC2086
-      confirm "Remove these orphans" ask && run_cmd sudo pacman -Rns --noconfirm $orphans
+      confirm "Remove these orphans" ask "これらのパッケージを削除しますか？" && run_cmd sudo pacman -Rns --noconfirm $orphans
     fi
   else
-    confirm "Clean the apt cache and remove unneeded packages" ask && need_sudo || return
+    confirm "Clean the apt cache and remove unneeded packages" ask "apt のキャッシュを掃除し、不要なパッケージを削除しますか？" && need_sudo || return
     run_quiet sudo apt-get clean
     run_quiet sudo apt-get autoremove -y
   fi
 }
 
-add_cat syslogs ask wsl "System logs + crash dumps" "journal down to 200 MB; systemd core dumps"
+add_cat syslogs ask wsl "System logs + crash dumps" "journal down to 200 MB; systemd core dumps" \
+  "システムのログ" "ジャーナルを 200 MB まで縮め、systemd のコアダンプを削除します"
 scan_syslogs() {
   local j c
   j=$(( $(du_kb /var/log/journal) - 204800 )); [ "$j" -gt 0 ] || j=0
@@ -846,12 +1002,13 @@ scan_syslogs() {
   echo $(( j + c ))
 }
 run_syslogs() {
-  confirm "Shrink the journal and remove crash dumps" ask && need_sudo || return
+  confirm "Shrink the journal and remove crash dumps" ask "ジャーナルを縮め、コアダンプを削除しますか？" && need_sudo || return
   [ "$(cat "$WORK/journal")" -gt 0 ] && run_quiet sudo journalctl --vacuum-size=200M
   [ "$(cat "$WORK/dumps")" -gt 0 ] && run_quiet sudo find /var/lib/systemd/coredump -mindepth 1 -maxdepth 1 -type f -delete
 }
 
-add_cat locales ask wsl "Unused locales" "/usr/share/locale, keeping: ${KEEP_LOCALES[*]}"
+add_cat locales ask wsl "Unused locales" "/usr/share/locale, keeping: ${KEEP_LOCALES[*]}" \
+  "使わないロケール" "/usr/share/locale。残すもの: ${KEEP_LOCALES[*]}"
 _locales() {
   local k expr=()
   for k in "${KEEP_LOCALES[@]}"; do expr+=( ! -name "$k" ! -name "${k}[_@.]*" ); done
@@ -859,26 +1016,29 @@ _locales() {
 }
 scan_locales() { _locales -print0 | xargs -0 -r du -skc -- 2>/dev/null | awk '$2 == "total" { s += $1 } END { printf "%d", s }'; }
 run_locales() {
-  confirm "Remove unused locales" ask && need_sudo || return
+  confirm "Remove unused locales" ask "使わないロケールを削除しますか？" && need_sudo || return
   local list=(); mapfile -d '' -t list < <(_locales -print0)
   [ "${#list[@]}" -gt 0 ] || return
-  if [ "$DRY_RUN" -eq 1 ]; then warn "[dry-run] would remove ${#list[@]} folders in /usr/share/locale"; return; fi
-  spin compacting "Removing" "/usr/share/locale" sudo rm -rf -- "${list[@]}" && ok "removed ${#list[@]} locales"
+  if [ "$DRY_RUN" -eq 1 ]; then warn "[dry-run] would remove ${#list[@]} folders in /usr/share/locale" "[dry-run] 削除対象: /usr/share/locale のフォルダ ${#list[@]} 件"; return; fi
+  spin compacting "$(L Removing 削除中)" "/usr/share/locale" sudo rm -rf -- "${list[@]}" \
+    && ok "removed ${#list[@]} locales" "ロケールを ${#list[@]} 件削除しました"
 }
 
 if [ "$INCLUDE_CUDA" -eq 1 ]; then
-  add_cat cuda ask wsl "System CUDA toolkit" "/opt/cuda or /usr/local/cuda; removing it loses nvcc and the like"
+  add_cat cuda ask wsl "System CUDA toolkit" "/opt/cuda or /usr/local/cuda; removing it loses nvcc and the like" \
+    "システムの CUDA" "/opt/cuda か /usr/local/cuda。削除すると nvcc などが使えなくなります"
   CUDA_DIR=$([ -d /opt/cuda ] && echo /opt/cuda || echo /usr/local/cuda)
   scan_cuda() { du_kb "$CUDA_DIR"; }
   run_cuda() {
-    confirm "Remove $CUDA_DIR" ask && need_sudo || return
+    confirm "Remove $CUDA_DIR" ask "$CUDA_DIR を削除しますか？" && need_sudo || return
     if have pacman && pacman -Qo "$CUDA_DIR" >/dev/null 2>&1; then run_cmd sudo pacman -R cuda --noconfirm
     else run_cmd sudo rm -rf "$CUDA_DIR"; fi
   }
 fi
 
 # ---------------- last: what the steps above released ----------------
-add_cat nix safe wsl "Nix store" "garbage collection, then hard links for duplicates; old generations only if you say so"
+add_cat nix safe wsl "Nix store" "garbage collection, then hard links for duplicates; old generations only if you say so" \
+  "Nix ストア" "GC のあと、重複をハードリンクにまとめます。古い世代は、確認したときだけ削除します"
 _nix_dead_kb() { nix-store --gc --print-dead 2>/dev/null | xargs -r nix-store -q --size 2>/dev/null | awk '{ s += $1 } END { printf "%d", s / 1024 }'; }
 # Generations of your own profiles older than NIX_KEEP_DAYS, without the current one
 _old_generations() {
@@ -913,25 +1073,28 @@ run_nix() {
   n=$(grep -c . "$WORK/nixgen")
   if [ "$n" -gt 0 ]; then
     sed 's/^/    /' "$WORK/nixgen" | head -n 10
-    confirm "Also delete $n generations older than $NIX_KEEP_DAYS days (no rollback to them)" ask && gc+=(--delete-older-than "${NIX_KEEP_DAYS}d")
+    confirm "Also delete $n generations older than $NIX_KEEP_DAYS days (no rollback to them)" ask \
+      "$NIX_KEEP_DAYS 日より古い世代 $n 件も削除しますか？（その世代には戻せなくなります）" && gc+=(--delete-older-than "${NIX_KEEP_DAYS}d")
   fi
   n=$(grep -c . "$WORK/direnv")
   if [ "$n" -gt 0 ]; then
     sed 's/^/    /' "$WORK/direnv" | head -n 10
-    if confirm "Also release $n direnv environments unused for $STALE_DAYS+ days (rebuilt when you enter them)" ask && [ "$DRY_RUN" -eq 0 ]; then
+    if confirm "Also release $n direnv environments unused for $STALE_DAYS+ days (rebuilt when you enter them)" ask \
+         "$STALE_DAYS 日以上使っていない direnv の環境 $n 件も解放しますか？（次に入ったときに作り直されます）" && [ "$DRY_RUN" -eq 0 ]; then
       while IFS= read -r l; do [ -L "$l" ] && rm -f -- "$l"; done < "$WORK/direnv"
     fi
   fi
-  confirm "Collect garbage in the Nix store" safe || return
+  confirm "Collect garbage in the Nix store" safe "Nix ストアの GC を実行しますか？" || return
   run_quiet "${gc[@]}"
   # after the collection: linking what is about to be deleted would be wasted writes
   run_quiet nix-store --optimise
 }
 
-add_cat trim ask - "Return free blocks" "fstrim, so that compacting the .vhdx on Windows gives the space back"
+add_cat trim ask - "Return free blocks" "fstrim, so that compacting the .vhdx on Windows gives the space back" \
+  "空きブロックの解放" "fstrim。Windows で .vhdx を圧縮したときに、容量が戻るようにします"
 scan_trim() { if have fstrim; then echo 1; else echo 0; fi; }
 run_trim() {
-  confirm "Run fstrim here" ask || return
+  confirm "Run fstrim here" ask "ここで fstrim を実行しますか？" || return
   need_sudo && run_quiet sudo fstrim -av
 }
 
@@ -977,7 +1140,8 @@ has_compact() {
 # ================================================================
 # Measure everything at once
 # ================================================================
-NAMEW=0; for k in "${KEYS[@]}"; do [ "${#NAME[$k]}" -gt "$NAMEW" ] && NAMEW=${#NAME[$k]}; done
+NAMEW=0; for k in "${KEYS[@]}"; do w=$(text_width "${NAME[$k]}"); [ "$w" -gt "$NAMEW" ] && NAMEW=$w; done
+declare -A PNAME; for k in "${KEYS[@]}"; do PNAME[$k]=$(pad "${NAME[$k]}" "$NAMEW"); done   # the names in equal width
 T0=$SECONDS
 
 _scan_one() {
@@ -990,7 +1154,8 @@ _scan_one() {
 # One row per category while it is measured. A block slides in the ones that are
 # busy; on a small terminal it is a single line instead.
 measure() {
-  local n=${#KEYS[@]} k i done_n kb tick=0 cols table=0 w=16 pos cells pid
+  local n=${#KEYS[@]} k i done_n kb tick=0 cols table=0 w=16 pos cells pid measuring
+  measuring=$(L Measuring 計測中)
   LIVE_WAS=$LIVE
   LIVE=0; host_info > "$WORK/host" & HOST_PID=$!
   scan_projects & pid=$!
@@ -1010,17 +1175,17 @@ measure() {
         for k in "${KEYS[@]}"; do
           if [ -f "$WORK/size.$k" ]; then
             read -r kb < "$WORK/size.$k"
-            printf '\r\e[2K  %s✔%s %-*s  %s%s%s %9s\n' "$c_grn" "$c_reset" "$NAMEW" "${NAME[$k]}" "$c_grn" "████████████████" "$c_reset" \
+            printf '\r\e[2K  %s✔%s %s  %s%s%s %9s\n' "$c_grn" "$c_reset" "${PNAME[$k]}" "$c_grn" "████████████████" "$c_reset" \
               "$( [ "$kb" -gt 1 ] && hkb "$kb" || echo - )" >&3
           else
             pos=$(( tick % ((w - 4) * 2) )); [ "$pos" -gt $(( w - 4 )) ] && pos=$(( (w - 4) * 2 - pos ))
             cells=""; for (( i = 0; i < w; i++ )); do if [ "$i" -ge "$pos" ] && [ "$i" -lt $(( pos + 4 )) ]; then cells+="█"; else cells+=" "; fi; done
-            printf '\r\e[2K  %s%s%s %-*s  %s%s%s %8ss\n' "$c_cyn" "${ROW_SPIN[$(( tick % 8 ))]}" "$c_reset" "$NAMEW" "${NAME[$k]}" \
+            printf '\r\e[2K  %s%s%s %s  %s%s%s %8ss\n' "$c_cyn" "${ROW_SPIN[$(( tick % 8 ))]}" "$c_reset" "${PNAME[$k]}" \
               "$c_cyn" "$cells" "$c_reset" $(( SECONDS - T0 )) >&3
           fi
         done
       else
-        printf '\r\e[2K%s%s%s  Measuring  %s  %d/%d' "$c_cyn" "${SPIN_searching[$(( tick % 8 ))]}" "$c_reset" "$(bar "$done_n" "$n" 12)" "$done_n" "$n" >&3
+        printf '\r\e[2K%s%s%s  %s  %s  %d/%d' "$c_cyn" "${SPIN_searching[$(( tick % 8 ))]}" "$c_reset" "$measuring" "$(bar "$done_n" "$n" 12)" "$done_n" "$n" >&3
       fi
     fi
     [ "$done_n" -eq "$n" ] && break
@@ -1049,32 +1214,36 @@ worth() {
 
 # The chart: what can be freed, by category.
 overview() {
-  local k max=1 safe=0 ask=0 tag none=() w=24 cols
+  local k max=1 safe=0 ask=0 tag none=() w=24 cols tsafe task sep list
+  tsafe="$c_grn$(L safe 安全)$c_reset"; task="$c_ylw$(L 'ask ' 確認)$c_reset"
   cols=$( [ "$LIVE" -eq 1 ] && term_cols || echo 100 )
   w=$(( cols - NAMEW - 24 )); [ "$w" -gt 28 ] && w=28; [ "$w" -lt 6 ] && w=0
   for k in "${KEYS[@]}"; do [ "${SIZE[$k]}" -gt "$max" ] && max=${SIZE[$k]}; done
-  hdr "What can be freed"
+  hdr "What can be freed" "空けられる容量"
   for k in "${KEYS[@]}"; do
     [ "$k" = trim ] && continue
     worth "$k" || { none+=("${NAME[$k]}"); continue; }
-    if [ "${TIER[$k]}" = safe ]; then tag="${c_grn}safe${c_reset}"; safe=$(( safe + SIZE[$k] ))
-    else tag="${c_ylw}ask ${c_reset}"; ask=$(( ask + SIZE[$k] )); fi
-    printf '  %s  %-*s  %s%s%s %9s\n' "$tag" "$NAMEW" "${NAME[$k]}" "$c_cyn" "$(bar "${SIZE[$k]}" "$max" "$w")" "$c_reset" \
+    if [ "${TIER[$k]}" = safe ]; then tag=$tsafe; safe=$(( safe + SIZE[$k] ))
+    else tag=$task; ask=$(( ask + SIZE[$k] )); fi
+    printf '  %s  %s  %s%s%s %9s\n' "$tag" "${PNAME[$k]}" "$c_cyn" "$(bar "${SIZE[$k]}" "$max" "$w")" "$c_reset" \
       "$( [ "${SIZE[$k]}" -gt 1 ] && hkb "${SIZE[$k]}" || echo '?' )"
   done
   say ""
-  say "  ${c_grn}safe${c_reset}  $(hkb "$safe"), regenerable, runs by itself with --yes"
-  say "  ${c_ylw}ask ${c_reset}  up to $(hkb "$ask"), always your choice, item by item where that helps"
-  [ "${#none[@]}" -gt 0 ] && note "nothing to free: $(printf '%s, ' "${none[@]}" | sed 's/, $//')"
-  note "measured in $(clock $(( SECONDS - T0 )))"
+  say "  $tsafe  $(hkb "$safe"), regenerable, runs by itself with --yes" "  $tsafe  $(hkb "$safe")。再生成できるもの。--yes なら自動で実行します"
+  say "  $task  up to $(hkb "$ask"), always your choice, item by item where that helps" "  $task  最大 $(hkb "$ask")。必ず確認し、必要なものは 1 件ずつ選べます"
+  if [ "${#none[@]}" -gt 0 ]; then
+    sep=$(L ', ' '、'); list=$(printf "%s$sep" "${none[@]}"); list=${list%"$sep"}
+    note "nothing to free: $list" "空けるものなし: $list"
+  fi
+  note "measured in $(clock $(( SECONDS - T0 )))" "計測時間 $(clock $(( SECONDS - T0 )))"
 }
 
 # ================================================================
-say "${c_bold}wsl-cleaner${c_reset} — WSL2 disk reclaimer"
-[ "$DRY_RUN" -eq 1 ] && warn "DRY-RUN: nothing will be deleted."
-say "Scan roots: ${SCAN_ROOTS[*]}"
+say "${c_bold}wsl-cleaner${c_reset} — WSL2 disk reclaimer" "${c_bold}wsl-cleaner${c_reset} — WSL2 のディスク容量を空けます"
+[ "$DRY_RUN" -eq 1 ] && warn "DRY-RUN: nothing will be deleted." "DRY-RUN: 何も削除しません。"
+say "Scan roots: ${SCAN_ROOTS[*]}" "探す場所: ${SCAN_ROOTS[*]}"
 START_USED_KB=$(disk_used_kb)
-say "Start: $(disk_line)"
+say "$(L Start: 開始時:) $(disk_line)"
 say ""
 LIVE_WAS=$LIVE; HOST_PID=
 measure
@@ -1119,23 +1288,25 @@ if [ "$DRY_RUN" -eq 0 ] && has_tty && [ "$(findmnt -n -o FSTYPE / 2>/dev/null)" 
   read -r RESV BLOCKS < <(sudo tune2fs -l "$ROOT_DEV" 2>/dev/null | awk -F: '
     /^Reserved block count/ { r = $2 + 0 } /^Block count/ { b = $2 + 0 } END { print r + 0, b + 0 }')
   if [ "${BLOCKS:-0}" -gt 0 ] && [ $(( RESV * 100 / BLOCKS )) -ge 2 ]; then
-    hdr "Setting: ext4 reserved blocks"
-    note "$ROOT_DEV keeps $(( RESV * 100 / BLOCKS ))% for root. Lowering it raises the free space inside WSL, not on Windows."
-    confirm "Lower it to 1% (tune2fs -m 1)" ask && run_cmd sudo tune2fs -m 1 "$ROOT_DEV"
+    hdr "Setting: ext4 reserved blocks" "設定: ext4 の予約領域"
+    note "$ROOT_DEV keeps $(( RESV * 100 / BLOCKS ))% for root. Lowering it raises the free space inside WSL, not on Windows." \
+      "$ROOT_DEV は $(( RESV * 100 / BLOCKS ))% を root 用に確保しています。下げると WSL の中の空きが増えます（Windows の空きは変わりません）。"
+    confirm "Lower it to 1% (tune2fs -m 1)" ask "1% に下げますか？（tune2fs -m 1）" && run_cmd sudo tune2fs -m 1 "$ROOT_DEV"
   fi
 fi
 
 CARGO_CFG="$HOME/.cargo/config.toml"
 SHARED_TARGET="$HOME/.cache/cargo-target"
 if [ -d "$HOME/.cargo" ] && ! grep -qs 'target-dir' "$CARGO_CFG" && [ -z "${CARGO_TARGET_DIR:-}" ]; then
-  hdr "Setting: one shared Cargo target dir"
-  note "Projects then share compiled dependencies. This script cleans that folder like any other target/."
-  if confirm "Point all Rust builds at $SHARED_TARGET" ask; then
-    if [ "$DRY_RUN" -eq 1 ]; then warn "[dry-run] append [build] target-dir to $CARGO_CFG"
+  hdr "Setting: one shared Cargo target dir" "設定: Cargo の target を 1 か所にまとめる"
+  note "Projects then share compiled dependencies. This script cleans that folder like any other target/." \
+    "コンパイル済みの依存関係をプロジェクトどうしで共有します。このスクリプトは、ほかの target/ と同じようにそこも掃除します。"
+  if confirm "Point all Rust builds at $SHARED_TARGET" ask "Rust のビルド先をすべて $SHARED_TARGET にしますか？"; then
+    if [ "$DRY_RUN" -eq 1 ]; then warn "[dry-run] append [build] target-dir to $CARGO_CFG" "[dry-run] $CARGO_CFG に [build] target-dir を追記します"
     else
       mkdir -p "$SHARED_TARGET"
       printf '\n[build]\ntarget-dir = "%s"\n' "$SHARED_TARGET" >> "$CARGO_CFG"
-      ok "configured $CARGO_CFG (target-dir=$SHARED_TARGET)"
+      ok "configured $CARGO_CFG (target-dir=$SHARED_TARGET)" "$CARGO_CFG を設定しました (target-dir=$SHARED_TARGET)"
     fi
   fi
 fi
@@ -1143,7 +1314,7 @@ fi
 # ================================================================
 # Summary
 # ================================================================
-hdr "Done"
+hdr "Done" "完了"
 wsl_kb=0; docker_kb=0; max=1; ran=0
 for k in "${TODO[@]}"; do
   [ "${FREED[$k]}" -gt "$max" ] && max=${FREED[$k]}
@@ -1153,67 +1324,78 @@ done
 for k in "${TODO[@]}"; do
   case "${RESULT[$k]}" in
     ran) size=$(hkb "${FREED[$k]}"); [ "${WHERE[$k]}" = - ] && size=ok
-         printf '  %s✔%s %-*s  %s%s%s %9s  %s%s%s\n' "$c_grn" "$c_reset" "$NAMEW" "${NAME[$k]}" "$c_grn" "$( [ "$WIDE" -eq 1 ] && bar "${FREED[$k]}" "$max" 16 )" "$c_reset" \
+         printf '  %s✔%s %s  %s%s%s %9s  %s%s%s\n' "$c_grn" "$c_reset" "${PNAME[$k]}" "$c_grn" "$( [ "$WIDE" -eq 1 ] && bar "${FREED[$k]}" "$max" 16 )" "$c_reset" \
            "$size" "$c_dim" "$(clock "${TOOK[$k]}")" "$c_reset" ;;
-    *)   printf '  %s· %-*s  %s%s\n' "$c_dim" "$NAMEW" "${NAME[$k]}" "${RESULT[$k]}" "$c_reset" ;;
+    preview) printf '  %s· %s  %s%s\n' "$c_dim" "${PNAME[$k]}" "$(L preview 表示のみ)" "$c_reset" ;;
+    *)   printf '  %s· %s  %s%s\n' "$c_dim" "${PNAME[$k]}" "$(L skipped 飛ばした)" "$c_reset" ;;
   esac
 done
-note "$ran of ${#TODO[@]} done in $(clock $(( SECONDS - T0 )))"
+note "$ran of ${#TODO[@]} done in $(clock $(( SECONDS - T0 )))" "${#TODO[@]} 件のうち $ran 件を実行（$(clock $(( SECONDS - T0 )))）"
 
 total_kb=$(( wsl_kb + docker_kb )); goal_kb=$(( GOAL_GB * 1024 * 1024 ))
 pct=$(( goal_kb > 0 ? total_kb * 100 / goal_kb : 0 ))
 say ""
-say "  used: $(hkb "$START_USED_KB")  ->  $(hkb "$(disk_used_kb)")   (freed ${c_grn}$(hkb "$wsl_kb")${c_reset} here, ${c_grn}$(hkb "$docker_kb")${c_reset} in Docker's disk)"
+used="$(hkb "$START_USED_KB")  ->  $(hkb "$(disk_used_kb)")"
+here="$c_grn$(hkb "$wsl_kb")$c_reset"; there="$c_grn$(hkb "$docker_kb")$c_reset"
+say "  used: $used   (freed $here here, $there in Docker's disk)" "  使用量: $used   （空いた量: ここ ${here}、Docker のディスク ${there}）"
 if [ "$DRY_RUN" -eq 1 ]; then
-  draw_bar 0 "(dry-run: nothing was deleted)"
+  draw_bar 0 "$(L "(dry-run: nothing was deleted)" "（dry-run のため、何も削除していません）")"
 else
-  draw_bar "$pct" "toward ${GOAL_GB} GiB goal"
-  [ "$pct" -ge 100 ] && say "  ${c_grn}Goal reached — nice cleanup!${c_reset}"
+  draw_bar "$pct" "$(L "toward ${GOAL_GB} GiB goal" "目標の ${GOAL_GB} GiB まで")"
+  [ "$pct" -ge 100 ] && say "  ${c_grn}Goal reached — nice cleanup!${c_reset}" "  ${c_grn}目標を達成しました。${c_reset}"
 fi
 
 # ---------------- what is left to do on Windows ----------------
-hdr "Next: shrink the .vhdx on Windows"
-spin searching "Asking" "Windows" wait_host "$HOST_PID"
-distro="${WSL_DISTRO_NAME:-<DistroName>}"
+hdr "Next: shrink the .vhdx on Windows" "次の手順: Windows で .vhdx を縮める"
+spin searching "$(L Asking 問い合わせ中)" "Windows" wait_host "$HOST_PID"
+distro="${WSL_DISTRO_NAME:-$(L "<DistroName>" "<ディストリビューション名>")}"
 used_b=$(( $(disk_used_kb) * 1024 ))
 while IFS=$'\t' read -r name bytes path; do
   case "$bytes" in ''|*[!0-9]*) continue ;; esac
   if [ "$name" = "$distro" ]; then
     gap=$(( (bytes - used_b) / 1024 )); [ "$gap" -gt 0 ] || gap=0
-    printf '  %-16s %s%s%s  %s on Windows, %s used inside\n' "$name" "$c_cyn" "$(bar $(( used_b / 1024 )) $(( bytes / 1024 )) 24)" "$c_reset" \
-      "$(hkb $(( bytes / 1024 )))" "$(hkb $(( used_b / 1024 )))"
-    say "  Compacting should give back about ${c_grn}$(hkb "$gap")${c_reset}."
+    size=$(hkb $(( bytes / 1024 ))); inside=$(hkb $(( used_b / 1024 ))); gap=$(hkb "$gap")
+    printf '  %-16s %s%s%s  %s\n' "$name" "$c_cyn" "$(bar $(( used_b / 1024 )) $(( bytes / 1024 )) 24)" "$c_reset" \
+      "$(L "$size on Windows, $inside used inside" "Windows 上 ${size}、中の使用量 $inside")"
+    say "  Compacting should give back about ${c_grn}$gap${c_reset}." "  圧縮すると、約 ${c_grn}$gap${c_reset} 戻る見込みです。"
   elif [ "$name" = docker ]; then
-    printf '  %-16s %s on Windows\n' "Docker" "$(hkb $(( bytes / 1024 )))"; docker_vhd=$path
+    size=$(hkb $(( bytes / 1024 )))
+    printf '  %-16s %s\n' "Docker" "$(L "$size on Windows" "Windows 上 $size")"; docker_vhd=$path
   fi
 done < "$WORK/host"
 say ""
-para "Freeing space here does not shrink the file on Windows. Save your work, then in PowerShell on Windows (this stops every WSL distro and Docker):"
+para "Freeing space here does not shrink the file on Windows. Save your work, then in PowerShell on Windows (this stops every WSL distro and Docker):" \
+  "ここで容量を空けても、Windows 上のファイルは縮みません。作業を保存してから、Windows の PowerShell で次を実行してください（すべての WSL と Docker が止まります）:"
 say ""
 say "    wsl --shutdown"
 if has_compact; then
-  say "    wsl --manage $distro --compact      # trims and compacts"
+  say "    wsl --manage $distro --compact      # trims and compacts" "    wsl --manage $distro --compact      # 解放と圧縮をまとめて行う"
 else
-  say "    Optimize-VHD -Path \"<path of ext4.vhdx>\" -Mode Full      # admin, needs Hyper-V"
-  note "  After 'wsl --update' to 2.9.8 or later: wsl --manage $distro --compact"
+  say "    Optimize-VHD -Path \"<path of ext4.vhdx>\" -Mode Full      # admin, needs Hyper-V" \
+    "    Optimize-VHD -Path \"<ext4.vhdx のパス>\" -Mode Full      # 管理者で実行。Hyper-V が必要"
+  note "  After 'wsl --update' to 2.9.8 or later: wsl --manage $distro --compact" "  'wsl --update' で 2.9.8 以降にした場合: wsl --manage $distro --compact"
 fi
 if [ "${docker_kb}" -gt 0 ] || [ -n "${docker_vhd:-}" ]; then
   say ""
-  para "Docker Desktop keeps its data in a separate file. Quit Docker Desktop first, then as admin:"
-  say "    Optimize-VHD -Path \"${docker_vhd:-<path of docker_data.vhdx>}\" -Mode Full"
+  para "Docker Desktop keeps its data in a separate file. Quit Docker Desktop first, then as admin:" \
+    "Docker Desktop のデータは別のファイルにあります。Docker Desktop を終了してから、管理者で実行してください:"
+  say "    Optimize-VHD -Path \"${docker_vhd:-$(L "<path of docker_data.vhdx>" "<docker_data.vhdx のパス>")}\" -Mode Full"
 fi
 say ""
-note "Compacting moves blocks inside the file, so it writes to the SSD. Do it after a large cleanup rather than on a schedule."
+note "Compacting moves blocks inside the file, so it writes to the SSD. Do it after a large cleanup rather than on a schedule." \
+  "圧縮はファイルの中のブロックを移動するため、SSD への書き込みが発生します。定期的にではなく、大きく掃除したあとに行ってください。"
 
 # The rest happens on Windows. Offer to open that script, never by itself.
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ -x "$SELF_DIR/windows/run-from-wsl.sh" ] && [ -n "$POWERSHELL" ]; then
-  hdr "Windows side"
+  hdr "Windows side" "Windows 側の掃除"
   if [ "$DRY_RUN" -eq 1 ]; then
-    note "Preview it with: windows/run-from-wsl.sh --dry-run"
+    note "Preview it with: windows/run-from-wsl.sh --dry-run" "内容の確認: windows/run-from-wsl.sh --dry-run"
   else
-    note "windows/CDriveCleaner.ps1 cleans the Windows drives and does the compacting. It opens in its own window and asks before every step."
-    confirm "Open it now (Windows asks for administrator rights)" ask && "$SELF_DIR/windows/run-from-wsl.sh"
+    note "windows/CDriveCleaner.ps1 cleans the Windows drives and does the compacting. It opens in its own window and asks before every step." \
+      "windows/CDriveCleaner.ps1 は Windows のドライブを掃除し、圧縮も行います。別のウィンドウで開き、手順ごとに確認します。"
+    confirm "Open it now (Windows asks for administrator rights)" ask "今すぐ開きますか？（Windows が管理者権限を確認します）" \
+      && "$SELF_DIR/windows/run-from-wsl.sh" --lang "${CHOSEN_LANG:-auto}"
   fi
 fi
 true   # a question answered with no is not an error

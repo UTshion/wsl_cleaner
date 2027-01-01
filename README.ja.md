@@ -54,7 +54,22 @@ cd wsl_cleaner
 | `--dry-run` | 下見のみ。削除も設定変更もしません。 |
 | `--yes`, `-y` | *安全*（safe）なカテゴリ（古いビルド成果物とキャッシュ）を自動実行。それ以外は都度確認します。 |
 | `--include-cuda` | システムの CUDA ツールキット（`/opt/cuda`）の削除も提案します。既定では無効。 |
+| `--lang ja\|en\|auto` | 表示する言語（デフォルト `auto`。[表示する言語](#表示する言語)を参照）。 |
 | `--help`, `-h` | 使い方を表示します。 |
+
+## 表示する言語
+
+表示は日本語と英語に対応しています。次の順に見て、最初に決まった言語を使います。
+
+1. `--lang ja` または `--lang en`
+2. 環境変数 `WSL_CLEANER_LANG`（`ja`、`en`、`auto`）
+3. ロケール。`LC_ALL`、`LC_MESSAGES`、`LANG` の順です（`C` ロケール以外では、
+   `LANGUAGE` があればそちらを優先します）。
+4. ロケールがないときは、`/etc/locale.conf` か `/etc/default/locale` の `LANG`
+
+日本語と英語以外の環境では英語になります。Windows 側のスクリプトは、`-Lang`、
+`WSL_CLEANER_LANG`、Windows の表示言語の順に決めます。変わるのは表示だけで、`y` などの
+答え方、オプション、終了コードはどちらの言語でも同じです。
 
 ## 環境変数による上書き
 
@@ -66,6 +81,7 @@ cd wsl_cleaner
 | `WSL_CLEANER_ORCA_ROOT` | `~/orca/workspaces` | Orca の worktree の置き場所。 |
 | `WSL_CLEANER_KEEP_LOCALES` | `en C` と `$LANG` の言語 | 残すロケールの接頭辞（スペース区切り）。例 `"en ja C"`。 |
 | `WSL_CLEANER_EXCLUDE` | （組み込みリスト） | 降りて行かないディレクトリ名（スペース区切り）。 |
+| `WSL_CLEANER_LANG` | `auto` | 表示する言語。`ja`、`en`、`auto` のどれか。 |
 | `WSL_CLEANER_GOAL_GB` | `20` | 解放量の目標(GiB)。終了時のプログレスバーはこの解放量で100%になります。 |
 
 終了時に解放量と、目標に近づくほど埋まるバーを表示します。`sudo` のパスワードは、

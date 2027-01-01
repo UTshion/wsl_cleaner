@@ -27,7 +27,7 @@ printf 'tmpfs /tmp tmpfs rw 0 0\n' > "$t/no-mounts"
 
 run() { # run <mounts file> [args]
   local m="$1"; shift; rm -f "$t/started"
-  out=$(T="$t" PATH="$t/bin:/usr/bin:/bin" WSL_CLEANER_MOUNTS="$m" WSL_CLEANER_BINFMT="$t/binfmt" "$here/windows/run-from-wsl.sh" "$@" 2>&1); rc=$?
+  out=$(LC_ALL="${locale:-C.UTF-8}" WSL_CLEANER_LANG="" T="$t" PATH="$t/bin:/usr/bin:/bin" WSL_CLEANER_MOUNTS="$m" WSL_CLEANER_BINFMT="$t/binfmt" "$here/windows/run-from-wsl.sh" "$@" 2>&1); rc=$?
 }
 check() { # check <what> <expected status> <text in the output>
   if [ "$rc" -eq "$2" ] && [[ "$out" == *"$3"* ]]; then echo "ok    $1"; else echo "FAIL  $1 (status $rc): $out"; fails=$(( fails + 1 )); fi
@@ -36,6 +36,13 @@ check() { # check <what> <expected status> <text in the output>
 run "$t/mounts" --dry-run --level 3
 check "found on the drive, mount root with a space" 0 "is open in a Windows window"
 grep -qs -- '-DryRun -Level 3' "$t/started" || { echo "FAIL  arguments were not passed on"; fails=$(( fails + 1 )); }
+grep -qs -- '-Lang' "$t/started" && { echo "FAIL  a language was passed on that nobody chose"; fails=$(( fails + 1 )); }
+run "$t/mounts" --dry-run --lang ja
+check "in Japanese" 0 "Windows のウィンドウで開きました"
+grep -qs -- '-Lang ja -DryRun' "$t/started" || { echo "FAIL  the language was not passed on"; fails=$(( fails + 1 )); }
+locale=ja_JP.UTF-8 run "$t/no-mounts"; check "Japanese locale" 1 "Windows のドライブもマウントされていません"
+run "$t/mounts" --lang fr; check "unknown language" 2 "--lang must be ja, en or auto"
+run "$t/mounts" --level 9 --lang=ja; check "wrong level" 2 "0 から 4"
 run "$t/no-mounts"; check "no Windows drive mounted" 1 "no Windows drive is mounted"
 mv "$ps" "$ps.away"
 run "$t/mounts";    check "drive mounted, file missing" 1 "not in Windows/System32"
